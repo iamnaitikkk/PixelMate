@@ -1,0 +1,55 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color: #12151f;
+  background: #f6f7ef;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+.pixelated {
+  image-rendering: pixelated;
+}
+
+/* ── Neo-brutalist "press in" click animation ───────────────────────────
+   Used on every shadow-crisp button/link across the app so clicking feels
+   like physically pushing the element into its hard-offset shadow, then
+   springing back. Works with any element that already has shadow-crisp +
+   border-ink (the shadow shrinks to 0 and the element shifts by the same
+   amount the shadow used to occupy). */
+.press-crisp {
+  transition: transform 110ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 110ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.press-crisp:active {
+  transform: translate(6px, 6px);
+  box-shadow: 0 0 0 #12151f;
+}
+
+/* Same press-in feel, scaled for the smaller 4px shadow used on compact/
+   icon-only buttons (e.g. the radial wheel buttons, dashboard card actions). */
+.press-crisp-sm {
+  transition: transform 100ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 100ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.press-crisp-sm:active {
+  transform: translate(4px, 4px);
+  box-shadow: 0 0 0 #12151f;
+}

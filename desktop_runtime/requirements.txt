@@ -1,0 +1,5 @@
+PyQt6==6.7.1
+Pillow==10.4.0
+psutil==6.0.0
+pywin32==306
+pynput==1.7.7

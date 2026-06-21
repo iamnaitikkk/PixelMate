@@ -1,0 +1,109 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+backend/venv/
+
+# Runtime-generated launcher (contains machine-specific absolute paths,
+# regenerated fresh by setup.bat on each machine — never commit it)
+desktop_runtime/launch_silent.vbs
+
+# Environment Variables & Secrets
+.env
+.env.*
+!.env.example
+
+# Flask
+instance/
+.flaskenv
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploads & Generated User Data
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/generated/*
+!backend/generated/.gitkeep
+!backend/generated/packages/
+!backend/generated/assets/
+!backend/generated/configs/
+backend/generated/packages/*
+!backend/generated/packages/.gitkeep
+backend/generated/assets/*
+!backend/generated/assets/.gitkeep
+backend/generated/configs/*
+!backend/generated/configs/.gitkeep
+avatar_generator/output/
+
+# Logs
+*.log
+logs/
+
+# IDE
+.vscode/
+.idea/
+
+# OS Files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Build / Distribution
+build/
+dist/
+installer_output/
+*.egg-info/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Type Checkers
+.mypy_cache/
+.pyre/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Temporary Files
+*.tmp
+*.temp
+*.bak
+
+# Cache
+.cache/
+
+# Secrets / Keys
+*.pem
+*.key
+*.crt
+*.p12
+credentials.json
+service-account.json
+
+# (Generated asset/output directories are already handled precisely above,
+# under "Uploads & Generated User Data" — keeping broad unrooted patterns
+# like "generated/" or "output/" here would re-ignore those directories
+# entirely and silently defeat the !.gitkeep exceptions above, since git
+# does not apply negation patterns inside an already-ignored parent dir.)
+
+# Node (if frontend later add kare)
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Next.js build output
+.next/
+out/
+frontend/.next/
+*.tsbuildinfo

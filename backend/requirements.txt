@@ -1,0 +1,8 @@
+Flask==3.0.3
+Flask-Cors==4.0.1
+Flask-JWT-Extended==4.6.0
+Flask-SQLAlchemy==3.1.1
+Werkzeug==3.0.3
+google-genai==1.21.1
+google-auth==2.35.0
+python-dotenv==1.0.1
