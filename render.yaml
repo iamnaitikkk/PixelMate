@@ -1,0 +1,85 @@
+# render.yaml — Render "Blueprint" for PixelMate.
+#
+# This defines both halves of the app in one file so Render can build and
+# deploy them together from a single repo, rather than configuring two
+# services by hand in the dashboard.
+#
+# HOW TO USE:
+#   1. Push this repo to GitHub (or GitLab).
+#   2. In the Render dashboard: New -> Blueprint -> connect this repo.
+#   3. Render reads this file and proposes both services below for you to
+#      review and deploy.
+#   4. After the first deploy, set the secret environment variables marked
+#      "sync: false" below in the Render dashboard (Render deliberately
+#      does not let you commit real secrets into this file).
+#
+# See backend/README.md and frontend/README.md for the full walkthrough,
+# including which free-tier tradeoffs to be aware of (cold starts on the
+# backend, and — if you don't switch DATABASE_URL to a Postgres instance —
+# the SQLite database resetting on every backend redeploy).
+
+services:
+  # ── Backend: Flask API as a Render Web Service ──────────────────────────
+  - type: web
+    name: pixelmate-backend
+    runtime: python
+    region: oregon
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn run:app --bind 0.0.0.0:$PORT
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      # Generate real random values for these two before going live; the
+      # defaults baked into config.py are for local development only.
+      - key: SECRET_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      # Defaults to a SQLite file, which resets on every redeploy on the
+      # free tier (Render's filesystem is ephemeral). For real persistence,
+      # create a free Render Postgres instance and paste its "Internal
+      # Database URL" here instead — no code changes needed either way.
+      - key: DATABASE_URL
+        sync: false
+      # Optional — leave blank to skip Gemini-based trait extraction from
+      # uploaded photos (the rest of avatar creation still works fine).
+      - key: GEMINI_API_KEY
+        sync: false
+      # Optional — leave blank to keep the Google Sign-In button hidden.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      # Update this to your actual frontend URL after the static site
+      # below gets its onrender.com address (or your custom domain).
+      - key: FRONTEND_ORIGIN
+        value: https://pixelmate-frontend.onrender.com
+
+  # ── Frontend: Next.js static export as a Render Static Site ─────────────
+  - type: web
+    name: pixelmate-frontend
+    runtime: static
+    region: oregon
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: out
+    envVars:
+      # Update this to your actual backend URL after the web service above
+      # gets its onrender.com address (or your custom domain).
+      - key: NEXT_PUBLIC_API_URL
+        value: https://pixelmate-backend.onrender.com/api
+      # Optional — leave blank to keep the Google Sign-In button hidden.
+      - key: NEXT_PUBLIC_GOOGLE_CLIENT_ID
+        sync: false
+    routes:
+      # The app has one dynamic route, /edit/<avatar id>. Static export can
+      # only pre-build a placeholder page for it (see
+      # frontend/app/edit/[id]/page.tsx for why), so any real id needs to
+      # be routed to that same HTML shell — the page's JavaScript then
+      # reads the real id from the URL client-side and fetches that
+      # avatar's data from the backend. Render only applies a rewrite when
+      # no real file exists at the requested path, so this never
+      # interferes with any other static asset.
+      - type: rewrite
+        source: /edit/*
+        destination: /edit/placeholder.html

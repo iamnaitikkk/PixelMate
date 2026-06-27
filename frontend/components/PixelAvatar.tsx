@@ -17,12 +17,16 @@ export type BehaviorConfig = {
   musicVibe: boolean;
   // Dance vibe (kept separate from “music detector”)
   vibeDance: boolean;
+  // Pet companion
+  hasPet: boolean;
   // Clothing addons
   hat: "none" | "cap" | "beanie" | "crown";
   scarf: boolean;
   cape: boolean;
   badge: boolean;
 };
+
+type OutfitId = "hoodie" | "jacket" | "sweater" | "tee";
 
 type Props = {
   preview?: {
@@ -166,6 +170,7 @@ export function PixelAvatar({
   // Clothing addon colors
   const hatColor = palette[1] || "#f8c14a";
   const outfitColor = palette[2] || "#38d996";
+  const outfit: OutfitId = (preview?.body as OutfitId) || "tee";
 
   return (
     <div className={`relative ${scale} flex items-center justify-center`} style={{ cursor: cfg?.clickReaction ? "pointer" : "default" }} onClick={handleClick}>
@@ -265,16 +270,60 @@ export function PixelAvatar({
         <div className="absolute left-[32%] top-[20%] h-[26%] w-[38%] bg-[#f1bf98]" />
         {/* Hair top */}
         <div className="absolute left-[28%] top-[16%] h-[12%] w-[46%]" style={{ background: palette[0] }} />
-        {/* Body/outfit */}
-        <div
-          className="absolute left-[34%] top-[46%] h-[28%] w-[36%]"
-          style={{
-            background: isMusic
-              ? `hsl(${musicBeat * 90}, 80%, 55%)`
-              : outfitColor,
-            transition: "background 0.2s",
-          }}
-        />
+        {/* Body/outfit — shape and detailing differ per outfit so the
+            selection in the create form actually shows up visually,
+            not just as a label. */}
+        {(() => {
+          const fillColor = isMusic ? `hsl(${musicBeat * 90}, 80%, 55%)` : outfitColor;
+          const shadeColor = isMusic ? `hsl(${musicBeat * 90}, 70%, 38%)` : palette[0];
+          const bodyStyle = { background: fillColor, transition: "background 0.2s" };
+
+          if (outfit === "hoodie") {
+            return (
+              <>
+                {/* Chunkier torso than the baseline tee, suggesting a
+                    thicker garment */}
+                <div className="absolute left-[32%] top-[44%] h-[30%] w-[40%]" style={bodyStyle} />
+                {/* Hood resting on the shoulders/neckline */}
+                <div className="absolute left-[35%] top-[42%] h-[6%] w-[34%]" style={{ background: shadeColor }} />
+                {/* Center drawstring */}
+                <div className="absolute left-[49%] top-[50%] h-[14%] w-[2%]" style={{ background: shadeColor }} />
+                {/* Kangaroo pocket line */}
+                <div className="absolute left-[36%] top-[64%] h-[1.5%] w-[32%]" style={{ background: shadeColor, opacity: 0.6 }} />
+              </>
+            );
+          }
+
+          if (outfit === "jacket") {
+            return (
+              <>
+                <div className="absolute left-[33%] top-[46%] h-[28%] w-[38%]" style={bodyStyle} />
+                {/* Open collar / lapels framing the neckline */}
+                <div className="absolute left-[35%] top-[46%] h-[8%] w-[6%]" style={{ background: shadeColor }} />
+                <div className="absolute left-[59%] top-[46%] h-[8%] w-[6%]" style={{ background: shadeColor }} />
+                {/* Center zipper */}
+                <div className="absolute left-[49%] top-[48%] h-[24%] w-[2%]" style={{ background: shadeColor }} />
+              </>
+            );
+          }
+
+          if (outfit === "sweater") {
+            return (
+              <>
+                <div className="absolute left-[34%] top-[46%] h-[28%] w-[36%]" style={bodyStyle} />
+                {/* Ribbed texture — a few thin horizontal lines */}
+                <div className="absolute left-[34%] top-[52%] h-[1.5%] w-[36%]" style={{ background: shadeColor, opacity: 0.35 }} />
+                <div className="absolute left-[34%] top-[59%] h-[1.5%] w-[36%]" style={{ background: shadeColor, opacity: 0.35 }} />
+                <div className="absolute left-[34%] top-[66%] h-[1.5%] w-[36%]" style={{ background: shadeColor, opacity: 0.35 }} />
+                {/* Crew neckline */}
+                <div className="absolute left-[42%] top-[46%] h-[3%] w-[20%]" style={{ background: shadeColor }} />
+              </>
+            );
+          }
+
+          // "tee" — the simple baseline silhouette
+          return <div className="absolute left-[34%] top-[46%] h-[28%] w-[36%]" style={bodyStyle} />;
+        })()}
         {/* Legs */}
         <div className="absolute left-[38%] top-[74%] h-[18%] w-[12%] bg-[#334155]" />
         <div className="absolute left-[56%] top-[74%] h-[18%] w-[12%] bg-[#334155]" />

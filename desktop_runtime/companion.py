@@ -7,7 +7,7 @@ from pathlib import Path
 
 import psutil
 from PyQt6.QtCore import QPoint, QPointF, QTimer, Qt
-from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap, QRadialGradient, QBrush
+from PyQt6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPen, QPixmap, QRadialGradient, QBrush
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 try:
@@ -34,6 +34,8 @@ STATE_DURATIONS = {
     "click_react": 1_400,
     "music":       8_000,
     "peek":          800,
+    "playful":     5_000,
+    "run":         7_000,
 }
 
 STATE_TICK_MS          = 1_000
@@ -183,11 +185,8 @@ class ActivityMonitor:
             l.daemon = True
             l.start()
             self._listeners.append(l)
-        if mouse:
-            l = mouse.Listener(on_move=self._mark_activity, on_click=self._mark_activity)
-            l.daemon = True
-            l.start()
-            self._listeners.append(l)
+        # Mouse tracking is handled by PixelCompanion's QTimer poll (Qt main thread)
+        # so we don't start a pynput mouse listener here.
 
 
 # ─── System monitor (battery / CPU) ────────────────────────────────────────────
@@ -309,18 +308,34 @@ class PixelCompanion(QWidget):
         # When not None, auto state-machine is paused and this state is forced.
         self.manual_override = None   # "sleep" | "music" | "walk" | None (auto)
 
+        # Position locked when an in-place override (music/playful) is activated —
+        # keeps the companion bouncing around *where the user clicked*, not at
+        # the screen floor. Walk/run still roam freely; sleep stays wherever it is.
+        self.locked_pos = None   # QPoint or None
+
         # Radial wheel state
         self.wheel_open    = False
         self.wheel_center  = QPoint(0, 0)
         self.wheel_hover   = None   # which option index is hovered
         self.wheel_options = [
-            {"id": "sleep", "label": "Sleep", "emoji": "😴"},
-            {"id": "music", "label": "Vibe",  "emoji": "🎵"},
-            {"id": "walk",  "label": "Walk",  "emoji": "🚶"},
+            {"id": "sleep",   "label": "Sleep",   "emoji": "😴"},
+            {"id": "music",   "label": "Vibe",    "emoji": "🎵"},
+            {"id": "walk",    "label": "Walk",    "emoji": "🚶"},
+            {"id": "playful", "label": "Playful", "emoji": "🎉"},
+            {"id": "run",     "label": "Run",     "emoji": "🏃"},
         ]
 
         # Sleep breathing / arm twitch animation phase
         self.sleep_phase = 0.0
+
+        # Sleep drop animation state
+        # Phases: None | "dropping" | "hidden" | "peeking" | "rising"
+        self.sleep_anim_phase = None   # current sub-phase
+        self._sleep_drop_y    = 0.0    # current Y during drop/rise (float)
+        self._sleep_drop_vy   = 0.0    # velocity during drop
+        self._sleep_origin_y  = 0      # Y position before drop started
+        self._sleep_peek_x    = 0      # X where peek will happen (mouse X)
+        self._mouse_moved_in_sleep = False  # flag: mouse moved while hidden
 
         # Widen widget further so the radial wheel (which extends beyond the
         # sprite) is never clipped by the window bounds.
@@ -352,6 +367,12 @@ class PixelCompanion(QWidget):
         self.state_timer.timeout.connect(self._choose_state)
         self.state_timer.start(STATE_TICK_MS)
 
+        # Qt-native global mouse poll — runs on main thread, works with pythonw
+        self._last_mouse_pos = QCursor.pos()
+        self._mouse_poll_timer = QTimer(self)
+        self._mouse_poll_timer.timeout.connect(self._poll_mouse)
+        self._mouse_poll_timer.start(150)   # check every 150ms
+
     def _screen_geometry(self):
         screen = self.screen() or QApplication.primaryScreen()
         return screen.availableGeometry() if screen else self.geometry()
@@ -368,17 +389,22 @@ class PixelCompanion(QWidget):
     def _set_state(self, new_state: str):
         if new_state == self.state:
             return
+        old_state             = self.state
         self.state            = new_state
         self.frame            = 0
         self.state_entered_at = time.time()
 
-        # Keep the window fully on-screen across state changes (without
-        # forcing it to any particular position) — this only matters if the
-        # companion was somehow positioned partially off-screen, e.g. after
-        # a multi-monitor change. A manual drag placement (anywhere on
-        # screen, including up in the air) is always respected — sleep
-        # included, so the companion sleeps wherever it currently is rather
-        # than jumping down to the floor.
+        # Entering sleep → start drop animation
+        if new_state == "sleep" and old_state != "sleep":
+            self._start_sleep_drop()
+            return  # skip clamp; drop will handle positioning
+
+        # Leaving sleep → reset sleep anim state
+        if old_state == "sleep":
+            self.sleep_anim_phase = None
+            self._mouse_moved_in_sleep = False
+            self.show()
+
         if not self.dragging:
             self._clamp_to_screen()
 
@@ -393,6 +419,84 @@ class PixelCompanion(QWidget):
         target_y = max(min_y, min(self.y(), max_y))
         if (target_x, target_y) != (self.x(), self.y()):
             self.move(target_x, target_y)
+
+    def _start_sleep_drop(self):
+        """Begin the drop-off-screen animation when companion goes to sleep."""
+        sr = self._screen_geometry()
+        self._sleep_origin_y   = self.y()
+        self._sleep_drop_y     = float(self.y())
+        self._sleep_drop_vy    = 0.0
+        self.sleep_anim_phase  = "dropping"
+        self._mouse_moved_in_sleep = False
+        self.show()
+
+    def _tick_sleep_drop(self):
+        """Called every animation tick while sleep_anim_phase is active."""
+        import math
+        sr      = self._screen_geometry()
+        floor_y = float(sr.bottom())          # just past screen bottom = fully hidden
+        hidden_threshold = floor_y + 10       # safely off-screen
+
+        if self.sleep_anim_phase == "dropping":
+            # Accelerate downward like gravity
+            self._sleep_drop_vy += 4.0        # px per tick acceleration
+            self._sleep_drop_y  += self._sleep_drop_vy
+            self.move(self.x(), int(self._sleep_drop_y))
+            if self._sleep_drop_y >= hidden_threshold:
+                self.sleep_anim_phase = "hidden"
+                self.hide()                   # fully invisible while sleeping
+
+        elif self.sleep_anim_phase == "hidden":
+            pass   # _poll_mouse handles hidden → peeking transition
+
+        elif self.sleep_anim_phase == "peeking":
+            # Snap to mouse X, peek from bottom — just head visible
+            sr       = self._screen_geometry()
+            peek_y   = sr.bottom() - int(WIDGET_H * 0.35)   # only top of widget shows
+            target_x = max(sr.left(), min(self._sleep_peek_x - WIDGET_W // 2,
+                                          sr.right() - WIDGET_W))
+            self.move(target_x, peek_y)
+            self.show()
+            self.update()
+
+        elif self.sleep_anim_phase == "rising":
+            # Rise back up to original position
+            sr        = self._screen_geometry()
+            target_y  = int(self._sleep_origin_y)
+            current_y = self.y()
+            step      = max(6, abs(target_y - current_y) // 5)
+            new_y     = current_y - step
+            if new_y <= target_y:
+                new_y = target_y
+                self.sleep_anim_phase  = None
+                self.state             = "idle"
+                self.manual_override   = None
+                self._mouse_moved_in_sleep = False
+                # Reset idle timer so companion doesn't instantly fall asleep again
+                self.monitor.last_activity = time.time()
+            self.move(self.x(), new_y)
+            self.show()
+            self.update()
+
+    def _poll_mouse(self):
+        """Qt-native mouse poll — main thread, works with pythonw, no pynput needed."""
+        pos = QCursor.pos()
+        if pos != self._last_mouse_pos:
+            self._last_mouse_pos = pos
+            self.monitor._mark_activity()   # count as user activity
+
+            if self.sleep_anim_phase == "hidden":
+                # Mouse moved while companion is hidden — trigger peek
+                self._sleep_peek_x = pos.x()
+                self.sleep_anim_phase = "peeking"
+                QTimer.singleShot(900, self._begin_rise_from_peek)
+
+    
+    def _begin_rise_from_peek(self):
+        """Transition from peek → rise. Called from main thread via QTimer."""
+        if self.sleep_anim_phase == "peeking":
+            self.sleep_anim_phase = "rising"
+            self._sleep_drop_vy   = 0.0
 
     # ── state machine ─────────────────────────────────────────────────────────
     def _choose_state(self):
@@ -422,6 +526,14 @@ class PixelCompanion(QWidget):
             if self.state != "walk":
                 self._set_state("walk")
             return
+        if self.manual_override == "playful":
+            if self.state != "playful":
+                self._set_state("playful")
+            return
+        if self.manual_override == "run":
+            if self.state != "run":
+                self._set_state("run")
+            return
 
         if self.state in ("click_react", "peek"):
             elapsed_ms = (time.time() - self.state_entered_at) * 1000
@@ -434,6 +546,10 @@ class PixelCompanion(QWidget):
             self._set_state("sleep")
             return
         if self.state == "sleep":
+            # Don't interrupt sleep while drop/peek/rise animation is running —
+            # let it complete fully before handing back to idle
+            if self.sleep_anim_phase is not None:
+                return
             if not self.monitor.is_idle():
                 self._set_state("idle")
             return
@@ -468,10 +584,12 @@ class PixelCompanion(QWidget):
             return
 
         next_state = {
-            "idle":   "walk",
-            "walk":   "sit",
-            "sit":    "idle",
-            "coding": "idle",
+            "idle":    "walk",
+            "walk":    "sit",
+            "sit":     "idle",
+            "coding":  "idle",
+            "playful": "idle",
+            "run":     "idle",
         }.get(self.state, "idle")
         self._set_state(next_state)
 
@@ -562,6 +680,10 @@ class PixelCompanion(QWidget):
         if was_dragging:
             self._maybe_start_throw()
             self._drag_samples = []
+            # If user dragged while an in-place override is active, re-anchor
+            # to the new drop position so the animation continues in-place there.
+            if self.manual_override in ("music", "playful"):
+                self.locked_pos = QPoint(self.x(), self.y())
         elif not self.wheel_open:
             # Released without ever crossing the drag threshold = a click.
             self._trigger_click_reaction()
@@ -635,18 +757,30 @@ class PixelCompanion(QWidget):
         # hands control back to the automatic state-machine.
         if self.manual_override == choice:
             self.manual_override = None
+            self.locked_pos = None
             self._set_state("idle")
             return
 
         if choice == "sleep":
             self.manual_override = "sleep"
+            self.locked_pos = None   # sleep uses its own clamp logic
             self._set_state("sleep")
         elif choice == "music":
             self.manual_override = "music"
+            self.locked_pos = QPoint(self.x(), self.y())   # vibe in-place
             self._set_state("music")
         elif choice == "walk":
             self.manual_override = "walk"
+            self.locked_pos = None   # walk roams freely
             self._set_state("walk")
+        elif choice == "playful":
+            self.manual_override = "playful"
+            self.locked_pos = QPoint(self.x(), self.y())   # hop in-place
+            self._set_state("playful")
+        elif choice == "run":
+            self.manual_override = "run"
+            self.locked_pos = None   # run roams freely
+            self._set_state("run")
 
     def _trigger_click_reaction(self):
         if not self.behavior.get("clickReaction", True):
@@ -690,6 +824,8 @@ class PixelCompanion(QWidget):
 
         if self.state == "sleep":
             self.sleep_phase += ANIMATION_TICK_MS / 1000.0
+            if self.sleep_anim_phase is not None:
+                self._tick_sleep_drop()
 
         if self.throwing:
             self._tick_throw_physics()
@@ -709,10 +845,37 @@ class PixelCompanion(QWidget):
                     self.direction = -1
                     self.move(right_bound, self.y())
 
+            if self.state == "run":
+                screen_rect = self._screen_geometry()
+                left_bound  = screen_rect.left()  + WALK_MARGIN_PX
+                right_bound = screen_rect.right() - WIDGET_W - WALK_MARGIN_PX
+                self.move(self.pos() + QPoint(5 * self.direction, 0))
+                if self.x() <= left_bound:
+                    self.direction = 1
+                    self.move(left_bound, self.y())
+                elif self.x() >= right_bound:
+                    self.direction = -1
+                    self.move(right_bound, self.y())
+
+            if self.state == "playful":
+                # Hop in-place: small left-right sway + vertical bounce,
+                # anchored to where the companion was when Playful was activated.
+                anchor_x = self.locked_pos.x() if self.locked_pos else self.x()
+                anchor_y = self.locked_pos.y() if self.locked_pos else (
+                    self._screen_geometry().bottom() - SPRITE_FEET_Y_PX - GROUND_OFFSET_PX
+                )
+                sway  = int(math.sin(self.frame / 2 * math.pi) * 6)
+                hop_y = int(-abs(math.sin(self.frame / 4 * math.pi)) * 10)
+                self.move(anchor_x + sway, anchor_y + hop_y)
+
             if self.state == "music":
-                bounce  = int(math.sin(self.frame / 8 * math.pi * 2) * 4)
-                base_y  = self._screen_geometry().bottom() - SPRITE_FEET_Y_PX - GROUND_OFFSET_PX
-                self.move(self.x(), base_y + bounce)
+                # Bounce vertically around wherever the companion currently is
+                # (locked_pos was saved when the user activated Vibe from the wheel).
+                bounce   = int(math.sin(self.frame / 8 * math.pi * 2) * 4)
+                anchor_y = self.locked_pos.y() if self.locked_pos else (
+                    self._screen_geometry().bottom() - SPRITE_FEET_Y_PX - GROUND_OFFSET_PX
+                )
+                self.move(self.x(), anchor_y + bounce)
 
         self.update()
 
@@ -788,15 +951,28 @@ class PixelCompanion(QWidget):
         scale  = 2
         colors = self._colors()
 
-        # ── SLEEP: draw character lying down on a bed ──────────────────────────
+        # ── SLEEP ─────────────────────────────────────────────────────────────────
         if self.state == "sleep":
-            self._draw_sleeping(painter, colors, scale)
-            if self.wheel_open:
-                self._draw_wheel(painter, colors)
-            return
+            if self.sleep_anim_phase == "peeking":
+                # Only draw peek sprite, then done
+                self._draw_sleep_peek(painter, colors, scale)
+                if self.wheel_open:
+                    self._draw_wheel(painter, colors)
+                return
+            elif self.sleep_anim_phase == "hidden":
+                # Invisible — draw nothing
+                return
+            # dropping / rising: fall through to normal standing sprite below
 
         # ── Normal vertical sprite ─────────────────────────────────────────────
-        bob = 1 if self.frame % 4 in [1, 2] and self.state in ("walk", "coding", "music") else 0
+        if self.state == "run":
+            bob = 2 if self.frame % 2 == 0 else -1
+        elif self.state == "playful":
+            bob = int(-abs(math.sin(self.frame / 4 * math.pi)) * 5)
+        elif self.frame % 4 in [1, 2] and self.state in ("walk", "coding", "music"):
+            bob = 1
+        else:
+            bob = 0
         if self.state == "click_react":
             elapsed = time.time() - self.state_entered_at
             bob = int(-5 * math.sin(elapsed * math.pi / 0.5)) if elapsed < 0.5 else 0
@@ -823,7 +999,11 @@ class PixelCompanion(QWidget):
         # Head
         self._rect(painter, ox + 8, oy + 18, 8, 16, colors["skin"], scale)
         self._rect(painter, ox + 4, oy + 8,  16, 14, colors["skin"], scale)
+        # Forehead highlight (top-left of face = light source)
+        self._rect(painter, ox + 5, oy + 9,  4, 3, colors["skin_hi"], scale)
         self._rect(painter, ox + 2, oy + 6,  20, 8,  colors["hair"], scale)
+        # Hair highlight stripe
+        self._rect(painter, ox + 5, oy + 6,  6, 2, colors["hair_hi"], scale)
 
         # Outfit
         if self.state == "music":
@@ -832,6 +1012,12 @@ class PixelCompanion(QWidget):
         else:
             outfit_color = colors["outfit"]
         self._rect(painter, ox + 4, oy + 24, 16, 18, outfit_color, scale)
+        # Outfit highlight on left shoulder area
+        outfit_hi = QColor(outfit_color).lighter(130).name()
+        outfit_sh = QColor(outfit_color).darker(120).name()
+        self._rect(painter, ox + 5, oy + 25, 4, 3, outfit_hi, scale)
+        # Outfit shadow on right/bottom
+        self._rect(painter, ox + 16, oy + 30, 3, 10, outfit_sh, scale)
 
         if self.behavior.get("cape"):
             self._rect(painter, ox + 2, oy + 26, 20, 18, colors["cape"], scale)
@@ -855,6 +1041,16 @@ class PixelCompanion(QWidget):
             arm_offset = 3 if self.frame % 2 else -3
             self._draw_arm(painter, ox - 4,  oy + 23 + arm_offset, -1, 15, outfit_color, colors, scale)
             self._draw_arm(painter, ox + 21, oy + 23 - arm_offset,  1, 15, outfit_color, colors, scale)
+        elif self.state == "run":
+            # Exaggerated fast pumping arms
+            arm_offset = 7 if self.frame % 2 else -7
+            self._draw_arm(painter, ox - 5,  oy + 20 + arm_offset, -1, 16, outfit_color, colors, scale)
+            self._draw_arm(painter, ox + 21, oy + 20 - arm_offset,  1, 16, outfit_color, colors, scale)
+        elif self.state == "playful":
+            # Both arms raised in celebration, slight wave
+            wave = int(3 * math.sin(time.time() * 8))
+            self._draw_arm(painter, ox - 4,  oy + 16 + wave, -1, 14, outfit_color, colors, scale)
+            self._draw_arm(painter, ox + 21, oy + 16 - wave,  1, 14, outfit_color, colors, scale)
         else:
             # idle / sit / coding / peek — arms resting at sides, with a
             # subtle idle sway so they don't look frozen/pasted-on.
@@ -867,20 +1063,54 @@ class PixelCompanion(QWidget):
         if self.state == "peek":
             self._rect(painter, ox + 7,  eye_y - 1, 4, 4, colors["ink"], scale)
             self._rect(painter, ox + 15, eye_y - 1, 4, 4, colors["ink"], scale)
+            # Shine dots on peek eyes
+            self._rect(painter, ox + 8,  eye_y - 1, 1, 1, "#ffffff", scale)
+            self._rect(painter, ox + 16, eye_y - 1, 1, 1, "#ffffff", scale)
         elif self.system.battery_low:
-            # Tired/droopy eyes — thin horizontal slits instead of the
-            # normal alert square eyes, echoing the "half-asleep" look
-            # without going all the way to the dedicated sleep animation.
+            # Tired/droopy eyes — thin horizontal slits
             self._rect(painter, ox + 7,  eye_y + 1, 4, 1, colors["ink"], scale)
             self._rect(painter, ox + 15, eye_y + 1, 4, 1, colors["ink"], scale)
+        elif self.state in ("playful", "click_react"):
+            # Big sparkly eyes for playful/excited state
+            self._rect(painter, ox + 7,  eye_y - 1, 4, 4, colors["ink"], scale)
+            self._rect(painter, ox + 15, eye_y - 1, 4, 4, colors["ink"], scale)
+            self._rect(painter, ox + 8,  eye_y - 1, 1, 1, "#ffffff", scale)
+            self._rect(painter, ox + 16, eye_y - 1, 1, 1, "#ffffff", scale)
         else:
-            self._rect(painter, ox + 8,  eye_y, 2, 2, colors["ink"], scale)
-            self._rect(painter, ox + 16, eye_y, 2, 2, colors["ink"], scale)
+            self._rect(painter, ox + 8,  eye_y, 2, 3, colors["ink"], scale)
+            self._rect(painter, ox + 16, eye_y, 2, 3, colors["ink"], scale)
+            # Shine dot — small white pixel at top-left of each eye
+            self._rect(painter, ox + 8,  eye_y, 1, 1, "#ffffff", scale)
+            self._rect(painter, ox + 16, eye_y, 1, 1, "#ffffff", scale)
 
         if self.traits.get("glasses"):
             self._rect(painter, ox + 6,  eye_y - 1, 6, 4, colors["ink"], scale)
             self._rect(painter, ox + 14, eye_y - 1, 6, 4, colors["ink"], scale)
             self._rect(painter, ox + 12, eye_y,     2, 1, colors["ink"], scale)
+
+        # Blush cheeks — tiny pink squares under the eyes, always visible
+        # for a cute/friendly look; skipped when asleep (handled in draw_sleeping)
+        blush_alpha = 180
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        blush_col = QColor(255, 160, 160, blush_alpha)
+        painter.fillRect((ox + 6) * scale, (eye_y + 3) * scale, 2 * scale, scale, blush_col)
+        painter.fillRect((ox + 17) * scale, (eye_y + 3) * scale, 2 * scale, scale, blush_col)
+
+        # Mouth — small smile below eyes
+        mouth_y = eye_y + 6
+        if self.state in ("music", "playful", "click_react"):
+            # Big open smile
+            self._rect(painter, ox + 8,  mouth_y,     5, 1, colors["ink"], scale)
+            self._rect(painter, ox + 7,  mouth_y - 1, 1, 1, colors["ink"], scale)
+            self._rect(painter, ox + 13, mouth_y - 1, 1, 1, colors["ink"], scale)
+        elif self.state == "coding":
+            # Focused neutral line
+            self._rect(painter, ox + 9, mouth_y, 3, 1, colors["ink"], scale)
+        else:
+            # Default small smile
+            self._rect(painter, ox + 9,  mouth_y,     3, 1, colors["ink"], scale)
+            self._rect(painter, ox + 8,  mouth_y - 1, 1, 1, colors["ink"], scale)
+            self._rect(painter, ox + 12, mouth_y - 1, 1, 1, colors["ink"], scale)
 
         # CPU-stressed sweat drop — small blue teardrop at the temple,
         # animated with a gentle bob so it doesn't look static. Shown
@@ -894,9 +1124,25 @@ class PixelCompanion(QWidget):
             self._rect(painter, drop_x - 1, drop_y + 3, 4, 1, "#54a7ff", scale)
 
         # Legs
-        leg_offset = 2 if self.frame % 2 and self.state in ("walk", "music") else 0
+        if self.state == "run":
+            # Big exaggerated running stride
+            leg_offset = 5 if self.frame % 2 else -5
+        elif self.state == "playful":
+            # Hopping — both legs slightly bent together
+            leg_offset = 2 if self.frame % 4 in (0, 1) else 0
+        elif self.state in ("walk", "music"):
+            leg_offset = 2 if self.frame % 2 else 0
+        else:
+            leg_offset = 0
+        # Leg shading — slightly darker inner strip for depth
         self._rect(painter, ox + 5,  oy + 42, 6, 10 + leg_offset, colors["pants"], scale)
         self._rect(painter, ox + 15, oy + 42, 6, 10 - leg_offset, colors["pants"], scale)
+        # Pant shading strip
+        self._rect(painter, ox + 9,  oy + 42, 1, 10 + leg_offset, colors["pants_shade"], scale)
+        self._rect(painter, ox + 19, oy + 42, 1, 10 - leg_offset, colors["pants_shade"], scale)
+        # Shoes — small dark blocks at foot
+        self._rect(painter, ox + 4,  oy + 50 + leg_offset, 8, 3, colors["ink"], scale)
+        self._rect(painter, ox + 14, oy + 50 - leg_offset, 8, 3, colors["ink"], scale)
 
         # ── Text overlays ─────────────────────────────────────────────────────
         painter.setPen(QColor(colors["ink"]))
@@ -932,6 +1178,35 @@ class PixelCompanion(QWidget):
                 font.setPointSize(13)
                 painter.setFont(font)
                 painter.drawText((ox + 24) * scale, (oy - 4) * scale, self.reaction_emoji)
+
+        # Run speed lines — horizontal streaks behind the companion
+        if self.state == "run":
+            painter.setPen(QPen(QColor(colors["ink"]), 1))
+            streak_x_base = (ox - 8 if self.direction > 0 else ox + 25) * scale
+            for i, (sy, sw) in enumerate([(oy + 20, 10), (oy + 28, 7), (oy + 35, 5)]):
+                alpha = 180 - i * 40
+                streak_col = QColor(colors["ink"])
+                streak_col.setAlpha(alpha)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(streak_col)
+                painter.fillRect(
+                    int(streak_x_base - (10 * scale if self.direction < 0 else 0)),
+                    sy * scale, sw * scale, scale, streak_col
+                )
+
+        # Playful sparkles floating around
+        if self.state == "playful":
+            sparkle_colors = ["#f59e0b", "#ec4899", "#6366f1", "#10b981"]
+            t = time.time()
+            for i, (dx, dy) in enumerate([(-12, -18), (16, -10), (18, -24), (-8, -28)]):
+                phase = t * 3 + i * 1.5
+                sx = int((ox + dx + math.sin(phase) * 4) * scale)
+                sy = int((oy + dy + math.cos(phase) * 3) * scale)
+                col = QColor(sparkle_colors[i % len(sparkle_colors)])
+                painter.fillRect(sx, sy, 2 * scale, 2 * scale, col)
+                painter.fillRect(sx - scale, sy + scale, scale, scale, col)
+                painter.fillRect(sx + 2 * scale, sy + scale, scale, scale, col)
+                painter.fillRect(sx, sy + 2 * scale, 2 * scale, scale, col)
 
         # Music notes
         if self.state == "music":
@@ -988,9 +1263,11 @@ class PixelCompanion(QWidget):
 
         # Vibrant, distinct color per wheel option
         WHEEL_COLORS = {
-            "sleep": ("#6366f1", "#818cf8", "#e0e7ff"),  # indigo
-            "music": ("#f97316", "#fb923c", "#fed7aa"),  # orange
-            "walk":  ("#10b981", "#34d399", "#d1fae5"),  # emerald
+            "sleep":   ("#6366f1", "#818cf8", "#e0e7ff"),  # indigo
+            "music":   ("#f97316", "#fb923c", "#fed7aa"),  # orange
+            "walk":    ("#10b981", "#34d399", "#d1fae5"),  # emerald
+            "playful": ("#ec4899", "#f472b6", "#fce7f3"),  # pink
+            "run":     ("#ef4444", "#f87171", "#fee2e2"),  # red
         }
 
         for i, option in enumerate(self.wheel_options):
@@ -1097,112 +1374,101 @@ class PixelCompanion(QWidget):
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
+    def _draw_sleep_peek(self, painter: QPainter, colors: dict, scale: int):
+        """Draw just the companion's head peeking up from the bottom edge.
+        Only the top portion of the widget is visible (we positioned widget
+        so only the head shows above the screen bottom)."""
+        p  = painter
+        S  = scale
+        ox = (WIDGET_W // S) // 2 - 12   # same horizontal centre as normal sprite
+
+        def px(x, y, w, h, col):
+            from PyQt6.QtGui import QColor
+            p.fillRect(int(x * S), int(y * S), int(w * S), int(h * S),
+                       QColor(col) if isinstance(col, str) else col)
+
+        # Head — positioned near widget TOP so it shows above screen floor
+        head_y = 2
+        px(ox,      head_y,     24, 22, colors["skin"])        # head
+        px(ox,      head_y,     24,  5, colors["hair"])        # hair
+        px(ox + 2,  head_y + 5, 20,  3, colors["hair"])        # hair fringe
+
+        # Wide peeking eyes — big + alert
+        px(ox + 5,  head_y + 9,  5, 5, colors["ink"])
+        px(ox + 14, head_y + 9,  5, 5, colors["ink"])
+        px(ox + 6,  head_y + 9,  2, 2, "#ffffff")              # shine L
+        px(ox + 15, head_y + 9,  2, 2, "#ffffff")              # shine R
+
+        # Glasses if trait set
+        if self.traits.get("glasses"):
+            px(ox + 4,  head_y + 8,  7, 7, colors["ink"])
+            px(ox + 13, head_y + 8,  7, 7, colors["ink"])
+            px(ox + 11, head_y + 10, 2, 1, colors["ink"])
+
+        # Hands gripping the edge (two small rectangles at bottom of widget)
+        hand_y = head_y + 20
+        px(ox + 2,  hand_y, 6, 4, colors["skin"])
+        px(ox + 16, hand_y, 6, 4, colors["skin"])
+        px(ox + 2,  hand_y, 6, 1, colors["skin_shade"])        # knuckle line
+        px(ox + 16, hand_y, 6, 1, colors["skin_shade"])
+
     def _draw_sleeping(self, painter: QPainter, colors: dict, scale: int):
-        """Draw the character lying on a cozy bed, with visible arms resting
-        on the blanket, a folded pillow, and a gentle breathing-chest
-        animation. Layered back-to-front: frame -> mattress -> body ->
-        blanket (covers lower body only) -> arms/head on top -> Zzz."""
-        s = scale // 2  # half-scale for this wider horizontal layout
 
-        bed_w   = 124
-        bed_h   = 52
-        ox      = (WIDGET_W - bed_w * s) // (2 * s)   # unscaled left edge, centered
-        floor_y = WIDGET_H - 26                        # unscaled bottom anchor
-        bed_top = floor_y - bed_h
+        """
+        Companion floats in the air in sleep position — no bed.
+        Body tilted horizontally, eyes closed, Zzz bubbles floating up.
+        """
+        import math
+        p = painter
+        S = scale
 
-        # ── Palette (harmonized warm-wood + soft-teal bedding) ──────────────
-        frame_color    = "#8b5e3c"   # warm wood frame
-        frame_shade    = "#6e4a2e"   # darker wood for legs/shadow edges
-        sheet_color    = "#3f6b73"   # soft teal mattress/sheet
-        sheet_shade    = "#345a61"   # darker teal for a subtle fold line
-        blanket_color  = "#e8a33d"   # warm amber blanket, contrasts the teal sheet
-        blanket_shade  = "#cf8a28"   # blanket fold shading
-        pillow_color   = "#fdf6ec"
-        pillow_shade   = "#ecdfc8"
+        def px(x, y, w, h, col):
+            c = QColor(col) if isinstance(col, str) else col
+            p.fillRect(int(x * S), int(y * S), int(w * S), int(h * S), c)
 
-        # ── Bed legs (small feet under the frame) ───────────────────────────
-        self._rect(painter, ox + 4,         floor_y + 4, 4, 8, frame_shade, s)
-        self._rect(painter, ox + bed_w - 8, floor_y + 4, 4, 8, frame_shade, s)
+        drift  = math.sin(self.sleep_phase * 0.8) * 2   # gentle float up/down
+        zzz_rise = int(math.sin(self.sleep_phase * 0.5) * 4)
 
-        # ── Frame outline (slightly larger than mattress, behind it) ───────
-        self._rect(painter, ox - 2, bed_top - 2, bed_w + 4, bed_h + 6, frame_color, s)
-        # Headboard (tall panel on the right side)
-        self._rect(painter, ox + bed_w - 6, bed_top - 18, 8, bed_h + 22, frame_color, s)
-        self._rect(painter, ox + bed_w - 6, bed_top - 18, 2, bed_h + 22, frame_shade, s)
+        # Canvas centre
+        W = WIDGET_W // S
+        H = WIDGET_H // S
+        CX = W // 2   # horizontal centre
+        CY = H // 2 + int(drift)  # vertical centre, gently floating
 
-        # ── Mattress / sheet ─────────────────────────────────────────────--
-        self._rect(painter, ox, bed_top, bed_w, bed_h, sheet_color, s)
-        self._rect(painter, ox, bed_top + bed_h - 3, bed_w, 3, sheet_shade, s)  # bottom fold shadow
+        # ── Body (lying horizontal, head to the left) ──────────────────────
+        # Head
+        px(CX - 18, CY - 6, 12, 12, colors["skin"])       # head block
+        px(CX - 16, CY - 4,  8,  2, colors["skin_shade"]) # face shading
 
-        # ── Pillow (near the headboard), with a soft fold crease ───────────
-        pillow_x, pillow_y, pillow_w, pillow_h = ox + bed_w - 32, bed_top - 6, 28, 18
-        self._rect(painter, pillow_x, pillow_y, pillow_w, pillow_h, pillow_color, s)
-        self._rect(painter, pillow_x + 4, pillow_y + pillow_h - 4, pillow_w - 8, 2, pillow_shade, s)
+        # Closed eyes (two small dashes)
+        px(CX - 16, CY - 2,  3,  1, colors["ink"])
+        px(CX - 11, CY - 2,  3,  1, colors["ink"])
 
-        # ── Breathing animation ──────────────────────────────────────────--
-        breath = int(2 * math.sin(self.sleep_phase * 1.6))   # slow chest rise/fall
+        # Hair on top of head
+        px(CX - 18, CY - 6, 12,  3, colors["hair"])
 
-        body_y = bed_top + 6
+        # Body (horizontal rectangle)
+        px(CX - 6,  CY - 4, 20,  8, colors["outfit"])     # torso
+        px(CX - 6,  CY - 4,  3,  8, colors["outfit"])     # left shoulder join
 
-        # Legs under the foot of the bed (drawn first; fully hidden under
-        # the blanket which is drawn next)
-        self._rect(painter, ox + 8,  body_y + 20, 16, 10, colors["pants"], s)
-        self._rect(painter, ox + 26, body_y + 20, 16, 10, colors["pants"], s)
+        # Legs stretched out to the right
+        px(CX + 14, CY - 3,  8,  4, colors["outfit"])     # upper legs
+        px(CX + 20, CY - 2,  6,  3, colors["skin"])       # feet
 
-        # Torso (rises/falls slightly with breathing)
-        self._rect(painter, ox + 8, body_y + breath, 44, 20 - breath, colors["outfit"], s)
+        # Arms tucked under head / along body
+        px(CX - 4,  CY + 3, 14,  3, colors["skin"])       # arm along body
 
-        # Head on the pillow
-        head_x, head_y = ox + bed_w - 30, bed_top - 4
-        self._rect(painter, head_x, head_y, 20, 16, colors["skin"], s)
-        # Hair
-        self._rect(painter, head_x - 2, head_y - 3, 22, 8, colors["hair"], s)
-        # Closed eyes (peaceful horizontal lines)
-        self._rect(painter, head_x + 4,  head_y + 8, 4, 1, colors["ink"], s)
-        self._rect(painter, head_x + 12, head_y + 8, 4, 1, colors["ink"], s)
-        # Small content smile
-        self._rect(painter, head_x + 8, head_y + 11, 4, 1, colors["ink"], s)
-
-        # ── Blanket draped over the legs/lower body only, stopping below
-        # the chest so the torso color and the resting arms stay visible
-        # above it (this is what makes the pose read as "sleeping" rather
-        # than "blanket covering everything"). ─────────────────────────────
-        blanket_y = body_y + 18
-        blanket_h = floor_y - blanket_y - 2
-        self._rect(painter, ox + 4, blanket_y, 48, blanket_h, blanket_color, s)
-        self._rect(painter, ox + 4, blanket_y, 48, 3, blanket_shade, s)            # top fold line
-        self._rect(painter, ox + 16, blanket_y + 6, 3, blanket_h - 10, blanket_shade, s)  # crease
-        self._rect(painter, ox + 30, blanket_y + 6, 3, blanket_h - 10, blanket_shade, s)  # crease
-
-        # Arms resting on top of the blanket's edge, right at the chest —
-        # drawn last so they're unmistakably on top, not buried under it.
-        arm_y = body_y + 8 + breath
-        self._rect(painter, ox + 6,  arm_y, 12, 7, colors["skin"], s)
-        self._rect(painter, ox + 34, arm_y, 12, 7, colors["skin"], s)
-        self._rect(painter, ox + 6,  arm_y + 6, 12, 1, colors["skin_shade"], s)
-        self._rect(painter, ox + 34, arm_y + 6, 12, 1, colors["skin_shade"], s)
-
-        # Ground shadow under the bed
-        self._rect(painter, ox - 4, floor_y + 12, bed_w + 8, 2, "#00000022", s)
-
-        # ── Zzz floating above the headboard ─────────────────────────────--
-        painter.setPen(QColor(colors["ink"]))
-        font = painter.font()
+        # ── Zzz floating above ─────────────────────────────────────────────
+        font = p.font()
         font.setBold(True)
-
-        zzz_drift = math.sin(self.sleep_phase * 0.8) * 3
-        base_x = (ox + bed_w + 4) * s
-        base_y = (bed_top - 16) * s
-
-        font.setPointSize(12)
-        painter.setFont(font)
-        painter.drawText(int(base_x + zzz_drift), int(base_y), "Z")
-        font.setPointSize(9)
-        painter.setFont(font)
-        painter.drawText(int(base_x + 15 + zzz_drift), int(base_y - 11), "z")
-        font.setPointSize(7)
-        painter.setFont(font)
-        painter.drawText(int(base_x + 26 + zzz_drift), int(base_y - 20), "z")
+        font.setPointSize(max(5, 7 * S // 2))
+        p.setFont(font)
+        p.setPen(QColor(colors["ink"]))
+        zx = int((CX + 6) * S)
+        zy = int((CY - 14) * S) - zzz_rise
+        p.drawText(zx,          zy,          "z")
+        p.drawText(zx + 5 * S,  zy - 4 * S, "Z")
+        p.drawText(zx + 11 * S, zy - 9 * S, "Z")
 
     def _rect(self, painter, x, y, w, h, color, scale):
         painter.fillRect(x * scale, y * scale, w * scale, h * scale, QColor(color))
@@ -1238,16 +1504,30 @@ class PixelCompanion(QWidget):
 
     def _colors(self):
         palette = self.traits.get("palette") or ["#1f2937", "#f59e0b", "#22c55e", "#f8fafc"]
+
+        # Priority: outfitColor (explicit) > palette[2] (from backend) > default green
+        # This ensures custom outfit colors always apply, even on old configs
+        outfit_color = self.traits.get("outfitColor")
+        if not outfit_color and len(palette) > 2:
+            outfit_color = palette[2]
+        if not outfit_color:
+            outfit_color = "#22c55e"
+        
+
+        hair_col = QColor(palette[0])
         return {
-            "hair":       palette[0],
-            "skin":       "#f2c6a0",
-            "skin_shade": "#e0a87a",
-            "outfit":     palette[2] if len(palette) > 2 else "#22c55e",
-            "pants":      "#334155",
-            "ink":        "#0f172a",
-            "hat":        palette[1] if len(palette) > 1 else "#f59e0b",
-            "hat_accent": palette[0],
-            "cape":       palette[0],
+            "hair":         palette[0],
+            "hair_hi":      QColor(hair_col).lighter(160).name(),
+            "skin":         "#f5c8a8",
+            "skin_shade":   "#e0a87a",
+            "skin_hi":      "#fde3c8",
+            "outfit":       outfit_color,
+            "pants":        "#334155",
+            "pants_shade":  "#1e293b",
+            "ink":          "#0f172a",
+            "hat":          palette[1] if len(palette) > 1 else "#f59e0b",
+            "hat_accent":   palette[0],
+            "cape":         palette[0],
         }
 
 
@@ -1271,8 +1551,39 @@ def load_config() -> dict:
     if not config_path.exists():
         config_path = Path.cwd() / "config.json"
     if config_path.exists():
-        return json.loads(config_path.read_text(encoding="utf-8"))
-    return {"name": "PixelMate", "traits": {}, "behavior": {}}
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    else:
+        cfg = {"name": "PixelMate", "traits": {}, "behavior": {}}
+
+    # ── Patch old configs saved before the behavior/palette fix ───────────────
+    # Ensure behavior dict has all expected keys so companion code never
+    # KeyErrors on a missing entry from an old download.
+    _BEHAVIOR_DEFAULTS = {
+        "hat": "none", "scarf": False, "cape": False, "badge": False,
+        "clickReaction": True, "reactionTemplate": "expressive",
+        "idleSleep": True, "idlePeek": True, "idleSpeech": True,
+        "musicVibe": True, "vibeDance": True, "hasPet": True,
+    }
+    existing_behavior = cfg.get("behavior") or {}
+    cfg["behavior"] = {**_BEHAVIOR_DEFAULTS, **existing_behavior}
+
+    # If traits carries an explicit outfitColor (written by new generator),
+    # make sure palette[2] matches it — this fixes old downloads where
+    # palette[2] was the default green #22c55e.
+    traits = cfg.get("traits", {})
+    explicit = traits.get("outfitColor")
+    palette  = list(traits.get("palette") or [])
+    if explicit and len(palette) > 2 and palette[2] != explicit:
+        # outfitColor exists but palette[2] is stale — sync palette to match
+        palette[2] = explicit
+        traits["palette"] = palette
+        cfg["traits"] = traits
+    elif not explicit and len(palette) > 2 and palette[2] != "#22c55e":
+        # outfitColor missing but palette[2] has a custom color — backfill it
+        traits["outfitColor"] = palette[2]
+        cfg["traits"] = traits
+
+    return cfg
 
 
 def _build_tray_icon() -> QIcon:
@@ -1316,12 +1627,21 @@ def _setup_tray_icon(app: QApplication, companion: "PixelCompanion") -> QSystemT
     toggle_action = QAction("Hide PixelMate", menu)
 
     def toggle_visibility():
-        if companion.isVisible():
-            companion.hide()
-            toggle_action.setText("Show PixelMate")
-        else:
+        # companion.hide() is called internally during sleep animation —
+        # use a dedicated flag so tray toggle always works correctly
+        if getattr(companion, '_tray_hidden', False):
+            companion._tray_hidden = False
+            # wake companion up if sleeping
+            if companion.state == "sleep":
+                companion.sleep_anim_phase = "rising"
             companion.show()
             toggle_action.setText("Hide PixelMate")
+        else:
+            companion._tray_hidden = True
+            # abort any sleep animation and just hide
+            companion.sleep_anim_phase = None
+            companion.hide()
+            toggle_action.setText("Show PixelMate")
 
     toggle_action.triggered.connect(toggle_visibility)
     menu.addAction(toggle_action)
@@ -1345,23 +1665,181 @@ def _setup_tray_icon(app: QApplication, companion: "PixelCompanion") -> QSystemT
     return tray
 
 
+class PixelDog(QWidget):
+    """
+    A tiny pixel-art Golden Retriever that follows the companion around.
+    It mirrors the companion's state (walk/run/sleep/idle/playful/music)
+    and always stays a fixed offset to its left or right depending on
+    direction.  Drawn entirely in code — no assets needed.
+    """
+
+    # Offset from the companion's position (px)
+    FOLLOW_DIST = 8    # horizontal gap (tight, right next to companion)
+    FOLLOW_Y    = 10   # dog sits slightly lower than companion (feet level)
+
+    def __init__(self, companion: "PixelCompanion"):
+        super().__init__()
+        self.companion = companion
+        self.frame     = 0
+        self._timer    = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(80)
+
+        # Window flags: same as companion — frameless, always-on-top, transparent
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint |
+            Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedSize(48, 48)
+        self._place()
+
+    # ── Positioning ───────────────────────────────────────────────────────────
+
+    def _place(self):
+        """Snap the dog to the correct position relative to the companion."""
+        c   = self.companion
+        cx  = c.x()
+        cy  = c.y() + c.height() - self.height() + self.FOLLOW_Y
+
+        if c.direction >= 0:
+            # companion faces right → dog to the left
+            dx = cx - self.FOLLOW_DIST - self.width()
+        else:
+            # companion faces left → dog to the right
+            dx = cx + c.width() + self.FOLLOW_DIST
+
+        # Clamp to screen
+        sr  = c._screen_geometry()
+        dx  = max(sr.left(), min(dx, sr.right() - self.width()))
+        dy  = max(sr.top(),  min(cy, sr.bottom() - self.height()))
+        self.move(int(dx), int(dy))
+
+    # ── Animation tick ────────────────────────────────────────────────────────
+
+    def _tick(self):
+        self.frame = (self.frame + 1) % 16
+        self._place()
+        self.update()
+
+    # ── Drawing ───────────────────────────────────────────────────────────────
+
+    def paintEvent(self, _event):                        # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        c     = self.companion
+        state = c.state
+        frame = self.frame
+        flip  = c.direction < 0   # mirror when facing left
+
+        def px(x, y, w, h, col):
+            if flip:
+                x = 48 - x - w
+            painter.fillRect(int(x), int(y), int(w), int(h),
+                             QColor(col) if isinstance(col, str) else col)
+
+        # ── Golden Retriever palette ───────────────────────────────────────────
+        GOLD  = "#d4922a"   # main coat
+        LIGHT = "#f0c060"   # chest / muzzle / paw lighter fur
+        DARK  = "#8b5a10"   # shading / ears
+        NOSE  = "#2a1a0a"   # nose + eyes
+        TONGUE= "#e05060"   # tongue (panting)
+        WHITE = "#f8f0dc"   # paw tips
+
+        # ── Body layout (48×48 canvas, dog occupies bottom ~32px) ─────────────
+        # Body Y base
+        BY = 16
+        # Leg animation
+        leg_swing = frame % 4 in (1, 2) and state in ("walk", "run", "playful", "music")
+
+        if state == "sleep":
+            # Dog curled up sleeping — oval body + head tucked
+            px(8,  28, 28, 12, GOLD)    # body oval
+            px(10, 26, 24,  4, LIGHT)   # back highlight
+            px(8,  36, 10,  4, DARK)    # tail curl
+            px(32, 28, 8,   8, GOLD)    # head tucked in
+            px(34, 30, 4,   4, LIGHT)   # muzzle
+            px(34, 30, 2,   2, NOSE)    # eye closed
+            px(36, 33, 3,   2, NOSE)    # nose
+            # Zzz tiny
+            font = painter.font(); font.setBold(True); font.setPointSize(6)
+            painter.setFont(font)
+            painter.setPen(QColor(NOSE))
+            painter.drawText(36, 22, "z")
+        else:
+            # Standing / walking dog (side view)
+
+            # Tail — wag when happy (idle/playful/music)
+            wag = int(math.sin(frame / 2 * math.pi) * 4) if state in ("idle", "playful", "music") else 0
+            px(4,  BY - 4 + wag, 6, 4, GOLD)    # tail up
+            px(4,  BY + wag,     4, 4, GOLD)
+
+            # Body
+            px(10, BY + 2,  26, 14, GOLD)
+            px(10, BY + 2,  26,  4, LIGHT)   # back lighter stripe
+            px(10, BY + 12, 26,  4, DARK)    # belly shadow
+
+            # Legs
+            loff = 3 if leg_swing else 0
+            px(12, BY + 14,  5, 10 + loff,   GOLD)   # front-left leg
+            px(18, BY + 14,  5, 10 - loff,   GOLD)   # front-right leg
+            px(28, BY + 14,  5, 10 - loff,   GOLD)   # back-left leg
+            px(34, BY + 14,  5, 10 + loff,   GOLD)   # back-right leg
+            # Paw tips
+            for lx in [12, 18, 28, 34]:
+                px(lx, BY + 22, 5, 2, WHITE)
+
+            # Neck + head
+            px(30, BY - 2,  10, 10, GOLD)   # neck
+            px(34, BY - 8,  14, 14, GOLD)   # head
+
+            # Ears (floppy)
+            ear_droop = 2 if frame % 8 < 4 else 0
+            px(34, BY - 6,  5, 10 + ear_droop, DARK)   # left ear
+            px(44, BY - 6,  4, 8  + ear_droop, DARK)   # right ear
+
+            # Muzzle
+            px(44, BY,      6, 6, LIGHT)
+            # Nose
+            px(48, BY + 1,  3, 3, NOSE)
+            # Eye
+            px(42, BY - 4,  3, 3, NOSE)
+            px(43, BY - 4,  1, 1, WHITE)   # eye shine
+
+            # Tongue (panting when running/playful)
+            if state in ("run", "playful") or (state == "walk" and frame % 8 < 4):
+                px(46, BY + 5, 3, 5, TONGUE)
+                px(47, BY + 8, 2, 2, TONGUE)
+
+        painter.end()
+
+
 def main():
-    app = QApplication(sys.argv)
+    # pythonw.exe has no console — redirect errors to a log file next to launcher
+    import pathlib, traceback
+    log_path = pathlib.Path(__file__).resolve().parent.parent / "pixelmate_error.log"
+    try:
+        app = QApplication.instance() or QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
 
-    # Keep running in the tray even if the companion window is hidden —
-    # without this, hiding the window (rather than quitting) would end the
-    # whole process the moment the last visible window closes.
-    app.setQuitOnLastWindowClosed(False)
+        cfg       = load_config()
+        companion = PixelCompanion(cfg)
+        companion.show()
+        companion.raise_()
 
-    companion = PixelCompanion(load_config())
-    companion.show()
+        # Spawn dog only if enabled in config behavior (default: True)
+        dog = None
+        if cfg.get("behavior", {}).get("hasPet", True):
+            dog = PixelDog(companion)
+            dog.show()
+            companion._pet_dog = dog
 
-    # Keep a reference on the app object so the tray icon and its menu
-    # aren't garbage-collected (PyQt does not keep non-widget objects like
-    # QSystemTrayIcon alive on their own).
-    app.tray_icon = _setup_tray_icon(app, companion)
-
-    sys.exit(app.exec())
+        app.tray_icon = _setup_tray_icon(app, companion)
+        sys.exit(app.exec())
+    except Exception:
+        log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        raise
 
 
 if __name__ == "__main__":

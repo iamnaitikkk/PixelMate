@@ -24,6 +24,9 @@ export function Header() {
         <Link href="/dashboard" className="px-3 py-2 text-ink">
           Dashboard
         </Link>
+        <Link href="/playground" className="px-3 py-2 text-ink">
+          Playground
+        </Link>
 
         {/* Avoid a login/logout flash on first paint: render nothing in
             this slot until we've checked localStorage client-side. */}

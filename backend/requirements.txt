@@ -6,3 +6,5 @@ Werkzeug==3.0.3
 google-genai==1.21.1
 google-auth==2.35.0
 python-dotenv==1.0.1
+gunicorn==22.0.0
+psycopg2-binary==2.9.9

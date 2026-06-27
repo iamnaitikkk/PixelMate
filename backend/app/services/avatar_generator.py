@@ -23,6 +23,38 @@ FALLBACK_CONFIG = {
 }
 
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _validate_palette(palette):
+    """Accepts a user-submitted palette only if it's a list of well-formed
+    #rrggbb hex color strings — this is rendered directly into CSS
+    `background` values on the frontend, so anything malformed (wrong
+    type, wrong length, non-hex characters) is silently dropped here
+    rather than ever reaching the database or the page."""
+    if not isinstance(palette, list) or not palette:
+        return None
+    if not all(isinstance(c, str) and _HEX_COLOR_RE.match(c) for c in palette):
+        return None
+    return list(palette)
+
+
+FALLBACK_BEHAVIOR = {
+    "hat": "none",
+    "scarf": False,
+    "cape": False,
+    "badge": False,
+    "clickReaction": True,
+    "reactionTemplate": "expressive",
+    "idleSleep": True,
+    "idlePeek": True,
+    "idleSpeech": True,
+    "musicVibe": True,
+    "vibeDance": True,
+    "hasPet": True,
+}
+
+
 def build_avatar_config(payload, base_config=None, force_variant=False):
     user_choices = {
         "hairStyle": payload.get("hairStyle"),
@@ -30,6 +62,7 @@ def build_avatar_config(payload, base_config=None, force_variant=False):
         "glasses": payload.get("glasses"),
         "accessories": payload.get("accessories"),
         "characterStyle": payload.get("characterStyle"),
+        "palette": _validate_palette(payload.get("palette")),
     }
     ai_config = _extract_traits_with_gemini(payload) if payload.get("photoDataUrl") else {}
     merged = {**FALLBACK_CONFIG, **(base_config or {}).get("traits", {}), **ai_config}
@@ -44,12 +77,27 @@ def build_avatar_config(payload, base_config=None, force_variant=False):
         merged["accessory"] = user_choices["accessories"]
     if user_choices["characterStyle"]:
         merged["style"] = _slug(user_choices["characterStyle"])
+    if user_choices["palette"]:
+        merged["palette"] = user_choices["palette"]
+        # Also persist outfitColor explicitly so companion.py can find it
+        # even on a very old runtime that predates the palette support.
+        if len(user_choices["palette"]) > 2:
+            merged["outfitColor"] = user_choices["palette"][2]
     if force_variant:
         merged["variantSeed"] = random.randint(1000, 9999)
+
+    # Build behavior config from the payload's `behavior` key (sent by the
+    # frontend create/edit form). Fall back to the existing config's behavior
+    # then to sensible defaults, so a re-generate never silently loses the
+    # user's clothing/reaction choices.
+    existing_behavior = (base_config or {}).get("behavior", {})
+    payload_behavior  = payload.get("behavior") or {}
+    behavior = {**FALLBACK_BEHAVIOR, **existing_behavior, **payload_behavior}
 
     return {
         "name": payload.get("name") or (base_config or {}).get("name") or "Companion",
         "traits": merged,
+        "behavior": behavior,
         "states": ["idle", "walk", "sit", "sleep"],
         "transitions": [
             {"from": "idle", "to": "walk", "event": "timer"},

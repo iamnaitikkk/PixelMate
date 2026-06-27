@@ -1,72 +1,24 @@
-"use client";
+import { EditClient } from "./EditClient";
 
-import { useEffect, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
-import { Save } from "lucide-react";
-import { Header } from "@/components/Header";
-import { PixelAvatar } from "@/components/PixelAvatar";
-import { Avatar, api } from "@/lib/api";
-import { useRequireAuth } from "@/lib/auth";
+// Required for `output: "export"` with a dynamic route segment. This app's
+// avatar IDs are created at runtime by users (not known at build time), so
+// real pages are resolved entirely client-side (see EditClient, which
+// fetches the avatar by ID from the Flask API after the page loads in the
+// browser): https://nextjs.org/docs/app/guides/static-exports
+//
+// NOTE: returning an empty array here would be the "no paths known yet"
+// signal in newer Next.js versions, but this project pins Next.js 14.2.4,
+// whose build step checks `prerenderRoutes.length` rather than whether
+// generateStaticParams is exported at all — an empty array is therefore
+// indistinguishable from "this function doesn't exist" and fails the
+// build. Returning one placeholder id satisfies that check; it's never
+// meant to resolve to a real avatar (EditClient handles every id value,
+// including ones never seen at build time, since routing past the initial
+// HTML shell happens client-side).
+export async function generateStaticParams() {
+  return [{ id: "placeholder" }];
+}
 
-
-export default function EditPage() {
-  const { id } = useParams<{ id: string }>();
-  const { checked } = useRequireAuth();
-  const router = useRouter();
-
-  const [avatar, setAvatar] = useState<Avatar | null>(null);
-  const [name, setName] = useState("");
-  const [glasses, setGlasses] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (!checked) return;
-    api<{ avatar: Avatar }>(`/avatars/${id}`)
-      .then((data) => {
-        setAvatar(data.avatar);
-        setName(data.avatar.name);
-        setGlasses(Boolean(data.avatar.preview?.hasGlasses));
-      })
-      .catch((err) => setError(err instanceof Error ? err.message : "Could not load companion."));
-  }, [id, checked]);
-
-  if (!checked) return null;
-
-  async function submit(event: React.FormEvent) {
-    event.preventDefault();
-    setError("");
-    try {
-      await api(`/avatars/${id}`, {
-        method: "PUT",
-        body: JSON.stringify({ name, glasses }),
-      });
-      router.push("/dashboard");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save companion.");
-    }
-  }
-
-  return (
-    <main className="min-h-screen bg-[#f6f7ef]">
-      <Header />
-      <section className="mx-auto grid max-w-5xl gap-8 px-6 py-10 md:grid-cols-[1fr_320px]">
-        <form onSubmit={submit} className="border-2 border-ink bg-white p-6 shadow-crisp">
-          <h1 className="text-4xl font-black">Edit Companion</h1>
-          <input className="mt-6 w-full border-2 border-ink px-4 py-3" placeholder="Companion name" value={name} onChange={(e) => setName(e.target.value)} />
-          <label className="mt-5 flex items-center gap-3 font-black">
-            <input className="h-5 w-5 accent-[#38d996]" type="checkbox" checked={glasses} onChange={(e) => setGlasses(e.target.checked)} />
-            Glasses
-          </label>
-          {error && <p className="mt-4 font-bold text-coral">{error}</p>}
-          <button className="press-crisp mt-6 inline-flex items-center gap-2 border-2 border-ink bg-mint px-5 py-3 font-black shadow-crisp">
-            <Save className="h-5 w-5" /> Save New Version
-          </button>
-        </form>
-        <aside className="flex min-h-[320px] flex-col items-center justify-center border-2 border-ink bg-sky p-6 shadow-crisp">
-          <PixelAvatar preview={avatar?.preview ? { ...avatar.preview, hasGlasses: glasses } : undefined} />
-          <p className="mt-4 text-xl font-black">{name || "PixelMate"}</p>
-        </aside>
-      </section>
-    </main>
-  );
+export default function EditPage({ params }: { params: { id: string } }) {
+  return <EditClient id={params.id} />;
 }

@@ -11,6 +11,20 @@ import { useRequireAuth } from "@/lib/auth";
 const hairStyles = ["black", "brown", "blonde", "curly", "short"];
 const outfits = ["hoodie", "jacket", "sweater", "tee"];
 
+// VIBGYOR — the seven rainbow colors, used as quick-pick swatches for the
+// outfit color. Picked as readable, saturated representatives of each
+// band rather than the literal physics wavelengths, so they look good as
+// flat-fill clothing rather than washed out or neon.
+const OUTFIT_COLORS: { name: string; hex: string }[] = [
+  { name: "Violet", hex: "#7c3aed" },
+  { name: "Indigo", hex: "#4338ca" },
+  { name: "Blue",   hex: "#2563eb" },
+  { name: "Green",  hex: "#16a34a" },
+  { name: "Yellow", hex: "#eab308" },
+  { name: "Orange", hex: "#ea580c" },
+  { name: "Red",    hex: "#dc2626" },
+];
+
 const REACTION_TEMPLATES: { id: ReactionTemplate; label: string; desc: string; emoji: string }[] = [
   { id: "expressive", label: "Expressive", desc: "Hearts, stars, hype energy", emoji: "✨" },
   { id: "chill", label: "Chill", desc: "Low effort, max cool", emoji: "😎" },
@@ -26,6 +40,7 @@ const DEFAULT_BEHAVIOR: BehaviorConfig = {
   idleSpeech: true,
   musicVibe: false,
   vibeDance: false,
+  hasPet: true,
   hat: "none",
 
   scarf: false,
@@ -40,8 +55,8 @@ export default function CreatePage() {
     name: "",
     hairStyle: "black",
     outfit: "hoodie",
+    outfitColor: "#16a34a",
     glasses: false,
-    photoDataUrl: "",
   });
   const [behavior, setBehavior] = useState<BehaviorConfig>(DEFAULT_BEHAVIOR);
   const [previewState, setPreviewState] = useState<"idle" | "music" | "sleep">("idle");
@@ -53,18 +68,13 @@ export default function CreatePage() {
     setBehavior((prev) => ({ ...prev, [key]: value }));
   }
 
-  async function readPhoto(file?: File) {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setForm((current) => ({ ...current, photoDataUrl: String(reader.result) }));
-    reader.readAsDataURL(file);
-  }
-
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     setError("");
     try {
-      await api("/avatars", { method: "POST", body: JSON.stringify({ ...form, behavior }) });
+      const { outfitColor, ...rest } = form;
+      const palette = ["#12151f", "#f8c14a", outfitColor, "#f6f7ef"];
+      await api("/avatars", { method: "POST", body: JSON.stringify({ ...rest, palette, behavior }) });
       router.push("/dashboard");
     } catch (err) {
       // On session-expiry, api() already redirects to /login — this just
@@ -85,10 +95,25 @@ export default function CreatePage() {
           <div className="space-y-4">
             <h2 className="text-xl font-black border-b-2 border-ink pb-2">Basic Info</h2>
             <input className="w-full border-2 border-ink px-4 py-3" placeholder="Companion name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-            <input className="w-full border-2 border-ink bg-white px-4 py-3" type="file" accept="image/*" onChange={(e) => readPhoto(e.target.files?.[0])} />
             <div className="grid gap-4 md:grid-cols-2">
               <Select label="Hair Style" value={form.hairStyle} options={hairStyles} onChange={(hairStyle) => setForm({ ...form, hairStyle })} />
               <Select label="Outfit" value={form.outfit} options={outfits} onChange={(outfit) => setForm({ ...form, outfit })} />
+            </div>
+            <div>
+              <p className="mb-2 text-sm font-black uppercase text-[#475569]">Outfit Color</p>
+              <div className="flex flex-wrap gap-2">
+                {OUTFIT_COLORS.map((c) => (
+                  <button
+                    key={c.hex}
+                    type="button"
+                    title={c.name}
+                    aria-label={c.name}
+                    onClick={() => setForm({ ...form, outfitColor: c.hex })}
+                    className={`press-crisp-sm h-10 w-10 border-2 border-ink ${form.outfitColor === c.hex ? "shadow-[3px_3px_0_#12151f] ring-2 ring-offset-2 ring-ink" : ""}`}
+                    style={{ background: c.hex }}
+                  />
+                ))}
+              </div>
             </div>
             <label className="flex items-center gap-3 font-black cursor-pointer">
               <input className="h-5 w-5 accent-[#38d996]" type="checkbox" checked={form.glasses} onChange={(e) => setForm({ ...form, glasses: e.target.checked })} />
@@ -159,6 +184,13 @@ export default function CreatePage() {
                 emoji="💬"
               />
               <BehaviorToggle
+                checked={behavior.hasPet}
+                onChange={(v) => toggleBehavior("hasPet", v)}
+                label="Pet Dog 🐶"
+                desc="Spawns a golden retriever companion"
+                emoji="🐕"
+              />
+              <BehaviorToggle
                 checked={behavior.musicVibe}
                 onChange={(v) => {
                   toggleBehavior("musicVibe", v);
@@ -212,7 +244,7 @@ export default function CreatePage() {
         {/* ── PREVIEW ── */}
         <aside className="flex min-h-[420px] flex-col items-center justify-center gap-4 border-2 border-ink bg-sky p-6 shadow-crisp lg:sticky lg:top-6 lg:self-start">
           <PixelAvatar
-            preview={{ hair: form.hairStyle, body: form.outfit, hasGlasses: form.glasses, palette: ["#12151f", "#f8c14a", "#38d996", "#f6f7ef"] }}
+            preview={{ hair: form.hairStyle, body: form.outfit, hasGlasses: form.glasses, palette: ["#12151f", "#f8c14a", form.outfitColor, "#f6f7ef"] }}
             behavior={behavior}
             state={previewState}
             controlled={previewState !== "idle"}
