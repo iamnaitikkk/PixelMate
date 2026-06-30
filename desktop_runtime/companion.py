@@ -323,19 +323,41 @@ class PixelCompanion(QWidget):
             {"id": "walk",    "label": "Walk",    "emoji": "🚶"},
             {"id": "playful", "label": "Playful", "emoji": "🎉"},
             {"id": "run",     "label": "Run",     "emoji": "🏃"},
+            {"id": "focus",   "label": "Focus",   "emoji": "🎯"},
         ]
 
         # Sleep breathing / arm twitch animation phase
         self.sleep_phase = 0.0
 
         # Sleep drop animation state
-        # Phases: None | "dropping" | "hidden" | "peeking" | "rising"
-        self.sleep_anim_phase = None   # current sub-phase
-        self._sleep_drop_y    = 0.0    # current Y during drop/rise (float)
-        self._sleep_drop_vy   = 0.0    # velocity during drop
-        self._sleep_origin_y  = 0      # Y position before drop started
-        self._sleep_peek_x    = 0      # X where peek will happen (mouse X)
-        self._mouse_moved_in_sleep = False  # flag: mouse moved while hidden
+        self.sleep_anim_phase      = None
+        self._sleep_drop_y         = 0.0
+        self._sleep_drop_vy        = 0.0
+        self._sleep_origin_y       = 0
+        self._sleep_peek_x         = 0
+        self._mouse_moved_in_sleep = False
+        # Sleep extras
+        self._speed_lines          = []
+        self._sleep_peek_count     = 0
+        self._deep_sleep           = False
+        self._deep_sleep_timer     = 0.0
+        self._sleep_talk_timer     = 0.0
+        self._sleep_talk_text      = ""
+        self._sleep_talk_show      = False
+        self._annoyed              = False
+        self._annoyed_until        = 0.0
+        self._combo_clicks         = 0
+        self._combo_reset_at       = 0.0
+        # Productivity
+        self._focus_mode           = False
+        self._pomo_active          = False
+        self._pomo_work_mins       = 25
+        self._pomo_break_mins      = 5
+        self._pomo_phase           = "work"
+        self._pomo_elapsed         = 0.0
+        self._pomo_session         = 0
+        self._todo_text            = ""
+        self._todo_active          = False
 
         # Widen widget further so the radial wheel (which extends beyond the
         # sprite) is never clipped by the window bounds.
@@ -421,38 +443,66 @@ class PixelCompanion(QWidget):
             self.move(target_x, target_y)
 
     def _start_sleep_drop(self):
-        """Begin the drop-off-screen animation when companion goes to sleep."""
-        sr = self._screen_geometry()
-        self._sleep_origin_y   = self.y()
-        self._sleep_drop_y     = float(self.y())
-        self._sleep_drop_vy    = 0.0
-        self.sleep_anim_phase  = "dropping"
+        """Drop off screen when entering sleep."""
+        self._sleep_origin_y       = self.y()
+        self._sleep_drop_y         = float(self.y())
+        self._sleep_drop_vy        = 0.0
+        self.sleep_anim_phase      = "dropping"
         self._mouse_moved_in_sleep = False
+        self._speed_lines          = []
+        self._sleep_peek_count     = 0
+        self._deep_sleep           = False
+        self._deep_sleep_timer     = 0.0
+        self._sleep_talk_timer     = 10.0
+        self._sleep_talk_show      = False
         self.show()
 
     def _tick_sleep_drop(self):
-        """Called every animation tick while sleep_anim_phase is active."""
-        import math
-        sr      = self._screen_geometry()
-        floor_y = float(sr.bottom())          # just past screen bottom = fully hidden
-        hidden_threshold = floor_y + 10       # safely off-screen
+        """Animation tick for all sleep sub-phases."""
+        import math, random
+        sr               = self._screen_geometry()
+        hidden_threshold = float(sr.bottom()) + 10
+        dt               = ANIMATION_TICK_MS / 1000.0
 
         if self.sleep_anim_phase == "dropping":
-            # Accelerate downward like gravity
-            self._sleep_drop_vy += 4.0        # px per tick acceleration
+            self._sleep_drop_vy += 5.0
             self._sleep_drop_y  += self._sleep_drop_vy
+            # Speed lines (blue dashes)
+            if len(self._speed_lines) < 14:
+                for _ in range(2):
+                    self._speed_lines.append([
+                        self.x() + random.randint(4, WIDGET_W - 8),
+                        int(self._sleep_drop_y) - random.randint(0, 24),
+                        random.randint(8, 20)
+                    ])
             self.move(self.x(), int(self._sleep_drop_y))
+            self.update()
             if self._sleep_drop_y >= hidden_threshold:
                 self.sleep_anim_phase = "hidden"
-                self.hide()                   # fully invisible while sleeping
+                self._speed_lines     = []
+                self.hide()
 
         elif self.sleep_anim_phase == "hidden":
-            pass   # _poll_mouse handles hidden → peeking transition
+            # Deep sleep counter
+            self._deep_sleep_timer += dt
+            if self._deep_sleep_timer >= 600:
+                self._deep_sleep = True
+            # Sleep talk timer
+            self._sleep_talk_timer -= dt
+            if self._sleep_talk_timer <= 0:
+                TALKS = [
+                    "more pixels...", "no more bugs...", "git push...",
+                    "ctrl+z...", "just one more line...", "stack overflow...",
+                    "why wont it work...", "segfault...", "null pointer...",
+                    "infinite loop zzz", "deploy on friday...", "merge conflict...",
+                ]
+                self._sleep_talk_text  = random.choice(TALKS)
+                self._sleep_talk_show  = True
+                self._sleep_talk_timer = random.uniform(12, 22)
+                QTimer.singleShot(3200, self._hide_sleep_talk)
 
         elif self.sleep_anim_phase == "peeking":
-            # Snap to mouse X, peek from bottom — just head visible
-            sr       = self._screen_geometry()
-            peek_y   = sr.bottom() - int(WIDGET_H * 0.35)   # only top of widget shows
+            peek_y   = sr.bottom() - int(WIDGET_H * 0.42)
             target_x = max(sr.left(), min(self._sleep_peek_x - WIDGET_W // 2,
                                           sr.right() - WIDGET_W))
             self.move(target_x, peek_y)
@@ -460,45 +510,146 @@ class PixelCompanion(QWidget):
             self.update()
 
         elif self.sleep_anim_phase == "rising":
-            # Rise back up to original position
-            sr        = self._screen_geometry()
             target_y  = int(self._sleep_origin_y)
             current_y = self.y()
-            step      = max(6, abs(target_y - current_y) // 5)
+            dist      = abs(target_y - current_y)
+            step      = max(8, dist // 4)
             new_y     = current_y - step
             if new_y <= target_y:
-                new_y = target_y
-                self.sleep_anim_phase  = None
-                self.state             = "idle"
-                self.manual_override   = None
+                new_y                      = target_y
+                self.sleep_anim_phase      = None
+                self.state                 = "idle"
+                self.manual_override       = None
                 self._mouse_moved_in_sleep = False
-                # Reset idle timer so companion doesn't instantly fall asleep again
+                self._deep_sleep           = False
+                self._deep_sleep_timer     = 0.0
+                self._sleep_peek_count     = 0
                 self.monitor.last_activity = time.time()
             self.move(self.x(), new_y)
             self.show()
             self.update()
 
+    def _hide_sleep_talk(self):
+        self._sleep_talk_show = False
+
     def _poll_mouse(self):
-        """Qt-native mouse poll — main thread, works with pythonw, no pynput needed."""
+        """Qt-native global mouse poll — runs on main thread, works with pythonw."""
         pos = QCursor.pos()
         if pos != self._last_mouse_pos:
             self._last_mouse_pos = pos
-            self.monitor._mark_activity()   # count as user activity
-
+            self.monitor._mark_activity()
             if self.sleep_anim_phase == "hidden":
-                # Mouse moved while companion is hidden — trigger peek
-                self._sleep_peek_x = pos.x()
-                self.sleep_anim_phase = "peeking"
-                QTimer.singleShot(900, self._begin_rise_from_peek)
+                self._sleep_peek_x  = pos.x()
+                self._sleep_peek_count += 1
+                self.sleep_anim_phase   = "peeking"
+                if self._deep_sleep and self._sleep_peek_count <= 2:
+                    QTimer.singleShot(1100, self._deep_sleep_resubmerge)
+                else:
+                    QTimer.singleShot(900, self._begin_rise_from_peek)
 
-    
+    def _deep_sleep_resubmerge(self):
+        """Deep sleep: peek briefly then go back under."""
+        if self.sleep_anim_phase == "peeking":
+            self.sleep_anim_phase = "hidden"
+            self.hide()
+
     def _begin_rise_from_peek(self):
-        """Transition from peek → rise. Called from main thread via QTimer."""
+        """Peek → rise."""
         if self.sleep_anim_phase == "peeking":
             self.sleep_anim_phase = "rising"
             self._sleep_drop_vy   = 0.0
 
+    def sleep_combo_click(self):
+        """5 rapid clicks while peeking = annoyed forceful wake."""
+        now = time.time()
+        if now - self._combo_reset_at > 1.5:
+            self._combo_clicks   = 0
+            self._combo_reset_at = now
+        self._combo_clicks += 1
+        if self._combo_clicks >= 5:
+            self._combo_clicks    = 0
+            self._annoyed         = True
+            self._annoyed_until   = time.time() + 4.0
+            self.sleep_anim_phase = "rising"
+            self.speech_text      = "ZZZ... HUH?! 😤"
+            self._idle_speech_active = True
+            self._idle_speech_until  = time.time() + 3.5
+
     # ── state machine ─────────────────────────────────────────────────────────
+    # ── Productivity ──────────────────────────────────────────────────────────
+
+    def _start_focus_mode(self):
+        self._focus_mode     = True
+        self.manual_override = "focus"
+        self.locked_pos      = QPoint(self.x(), self.y())
+        self._set_state("idle")
+        self._pomo_active    = True
+        self._pomo_phase     = "work"
+        self._pomo_elapsed   = 0.0
+        self.speech_text     = "Focus mode ON 🎯"
+        self._idle_speech_active = True
+        self._idle_speech_until  = time.time() + 2.5
+        if not hasattr(self, "_pomo_timer"):
+            self._pomo_timer = QTimer(self)
+            self._pomo_timer.timeout.connect(self._tick_pomo)
+        self._pomo_timer.start(1000)
+
+    def _stop_focus_mode(self):
+        self._focus_mode     = False
+        self._pomo_active    = False
+        self.manual_override = None
+        self.locked_pos      = None
+        if hasattr(self, "_pomo_timer"):
+            self._pomo_timer.stop()
+        self.speech_text     = f"Done! {self._pomo_session} sessions 🎉"
+        self._idle_speech_active = True
+        self._idle_speech_until  = time.time() + 3.0
+        self._set_state("playful")
+
+    def _tick_pomo(self):
+        if not self._pomo_active:
+            return
+        self._pomo_elapsed += 1.0
+        work_s  = self._pomo_work_mins  * 60
+        break_s = self._pomo_break_mins * 60
+        if self._pomo_phase == "work" and self._pomo_elapsed >= work_s:
+            self._pomo_phase     = "break"
+            self._pomo_elapsed   = 0.0
+            self._pomo_session  += 1
+            self.speech_text     = f"Session {self._pomo_session} done! Rest 🛋️"
+            self._idle_speech_active = True
+            self._idle_speech_until  = time.time() + 4.0
+            self._set_state("playful")
+            QTimer.singleShot(5000, lambda: self._set_state("idle") if self._focus_mode else None)
+        elif self._pomo_phase == "break" and self._pomo_elapsed >= break_s:
+            self._pomo_phase   = "work"
+            self._pomo_elapsed = 0.0
+            self.speech_text   = "Back to work! 💪"
+            self._idle_speech_active = True
+            self._idle_speech_until  = time.time() + 2.5
+            self._set_state("idle")
+        remaining = (work_s if self._pomo_phase == "work" else break_s) - self._pomo_elapsed
+        if remaining == 300:
+            self.speech_text = "5 min left! ⏰"
+            self._idle_speech_active = True
+            self._idle_speech_until  = time.time() + 2.5
+        self.update()
+
+    def _pomo_progress(self):
+        if not self._pomo_active:
+            return None, 0.0
+        total = (self._pomo_work_mins if self._pomo_phase == "work" else self._pomo_break_mins) * 60
+        return self._pomo_phase, min(1.0, self._pomo_elapsed / total)
+
+    def _pomo_remaining_str(self):
+        total = (self._pomo_work_mins if self._pomo_phase == "work" else self._pomo_break_mins) * 60
+        rem   = max(0, int(total - self._pomo_elapsed))
+        return f"{rem // 60:02d}:{rem % 60:02d}"
+
+    def set_todo(self, text: str):
+        self._todo_text   = text[:20]
+        self._todo_active = bool(text)
+
     def _choose_state(self):
         self.monitor.tick()
         self.system.tick()
@@ -533,6 +684,10 @@ class PixelCompanion(QWidget):
         if self.manual_override == "run":
             if self.state != "run":
                 self._set_state("run")
+            return
+        if self.manual_override == "focus":
+            if self.state not in ("idle", "playful"):
+                self._set_state("idle")
             return
 
         if self.state in ("click_react", "peek"):
@@ -606,6 +761,8 @@ class PixelCompanion(QWidget):
         return QPoint(cx, cy)
 
     def mousePressEvent(self, event):
+        if self.state == "sleep":
+            self.sleep_combo_click()
         if event.button() == Qt.MouseButton.RightButton:
             if self.wheel_open:
                 self._close_wheel()
@@ -779,8 +936,13 @@ class PixelCompanion(QWidget):
             self._set_state("playful")
         elif choice == "run":
             self.manual_override = "run"
-            self.locked_pos = None   # run roams freely
+            self.locked_pos = None
             self._set_state("run")
+        elif choice == "focus":
+            if self._focus_mode:
+                self._stop_focus_mode()
+            else:
+                self._start_focus_mode()
 
     def _trigger_click_reaction(self):
         if not self.behavior.get("clickReaction", True):
@@ -954,15 +1116,27 @@ class PixelCompanion(QWidget):
         # ── SLEEP ─────────────────────────────────────────────────────────────────
         if self.state == "sleep":
             if self.sleep_anim_phase == "peeking":
-                # Only draw peek sprite, then done
                 self._draw_sleep_peek(painter, colors, scale)
                 if self.wheel_open:
                     self._draw_wheel(painter, colors)
                 return
             elif self.sleep_anim_phase == "hidden":
-                # Invisible — draw nothing
                 return
-            # dropping / rising: fall through to normal standing sprite below
+            # dropping / rising — normal standing sprite + speed lines + zzz
+            if self.sleep_anim_phase == "dropping":
+                pen = QPen(QColor("#54a7ff"), 2)
+                painter.setPen(pen)
+                for (lx, ly, ln) in getattr(self, "_speed_lines", []):
+                    wx = lx - self.x()
+                    wy = ly - self.y()
+                    if 0 <= wx < WIDGET_W:
+                        painter.drawLine(wx, wy, wx, wy + ln)
+                # Zzz trail
+                painter.setPen(QColor(colors["ink"]))
+                fz = painter.font(); fz.setPointSize(6); fz.setBold(True)
+                painter.setFont(fz)
+                painter.drawText(WIDGET_W // 2,      6, "z")
+                painter.drawText(WIDGET_W // 2 + 6,  2, "Z")
 
         # ── Normal vertical sprite ─────────────────────────────────────────────
         if self.state == "run":
@@ -1223,7 +1397,43 @@ class PixelCompanion(QWidget):
         if self.system.battery_low:
             self._draw_battery_badge(painter, colors)
 
-        # Radial wheel renders on top of everything, regardless of state
+        # ── Focus ring ────────────────────────────────────────────────────────
+        if getattr(self, "_focus_mode", False) and getattr(self, "_pomo_active", False):
+            phase, progress = self._pomo_progress()
+            cx_f   = WIDGET_W / 2
+            cy_f   = WIDGET_H / 2
+            radius = WIDGET_W / 2 - 4
+            ring_col = QColor("#0ea5e9") if phase == "work" else QColor("#22c55e")
+            bg_pen = QPen(QColor(80, 80, 80, 55), 4)
+            painter.setPen(bg_pen)
+            painter.drawEllipse(QPointF(cx_f, cy_f), radius, radius)
+            arc_pen = QPen(ring_col, 4)
+            arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(arc_pen)
+            span = int(-progress * 360 * 16)
+            painter.drawArc(int(cx_f - radius), int(cy_f - radius),
+                            int(radius * 2), int(radius * 2), 90 * 16, span)
+            painter.setPen(QColor(colors["ink"]))
+            fr = painter.font(); fr.setPointSize(6); fr.setBold(True)
+            painter.setFont(fr)
+            painter.drawText(int(cx_f) - 14, WIDGET_H - 6, self._pomo_remaining_str())
+            fr.setPointSize(4); painter.setFont(fr)
+            painter.drawText(int(cx_f) - 9, 10,
+                             "WORK" if phase == "work" else "BREAK")
+
+        # ── Todo sign ─────────────────────────────────────────────────────────
+        if getattr(self, "_todo_active", False) and self._todo_text:
+            ft = painter.font(); ft.setPointSize(5); ft.setBold(True)
+            painter.setFont(ft)
+            txt = self._todo_text[:20]
+            tw  = len(txt) * 4 + 6
+            tx  = (WIDGET_W - tw) // 2
+            painter.fillRect(tx, 2, tw, 12, QColor("#f8c14a"))
+            painter.setPen(QColor(colors["ink"]))
+            painter.drawRect(tx, 2, tw, 12)
+            painter.drawText(tx + 3, 11, txt)
+
+        # Radial wheel renders on top of everything
         if self.wheel_open:
             self._draw_wheel(painter, colors)
 
@@ -1268,6 +1478,7 @@ class PixelCompanion(QWidget):
             "walk":    ("#10b981", "#34d399", "#d1fae5"),  # emerald
             "playful": ("#ec4899", "#f472b6", "#fce7f3"),  # pink
             "run":     ("#ef4444", "#f87171", "#fee2e2"),  # red
+            "focus":   ("#0ea5e9", "#38bdf8", "#e0f2fe"),  # cyan
         }
 
         for i, option in enumerate(self.wheel_options):
@@ -1405,12 +1616,45 @@ class PixelCompanion(QWidget):
             px(ox + 13, head_y + 8,  7, 7, colors["ink"])
             px(ox + 11, head_y + 10, 2, 1, colors["ink"])
 
-        # Hands gripping the edge (two small rectangles at bottom of widget)
+        # Hands gripping the edge
         hand_y = head_y + 20
         px(ox + 2,  hand_y, 6, 4, colors["skin"])
         px(ox + 16, hand_y, 6, 4, colors["skin"])
-        px(ox + 2,  hand_y, 6, 1, colors["skin_shade"])        # knuckle line
+        px(ox + 2,  hand_y, 6, 1, colors["skin_shade"])
         px(ox + 16, hand_y, 6, 1, colors["skin_shade"])
+
+        # Sweat drop — "caught!" expression
+        px(ox + 27, head_y + 5, 2, 4, "#54a7ff")
+        px(ox + 26, head_y + 9, 4, 2, "#54a7ff")
+
+        # Annoyed X eyes after combo wake
+        if getattr(self, "_annoyed", False) and time.time() < self._annoyed_until:
+            painter.setPen(QColor(colors["ink"]))
+            f2 = p.font(); f2.setBold(True); f2.setPointSize(5)
+            p.setFont(f2)
+            p.drawText(int((ox + 5) * S), int((head_y + 15) * S), "X")
+            p.drawText(int((ox + 14) * S), int((head_y + 15) * S), "X")
+
+        # Nightcap at 2–4 AM or deep sleep
+        import datetime
+        hr = datetime.datetime.now().hour
+        if getattr(self, "_deep_sleep", False) or (2 <= hr < 4):
+            px(ox + 6,  head_y - 5,  12, 2, "#6b21a8")
+            px(ox + 8,  head_y - 9,   8, 4, "#6b21a8")
+            px(ox + 10, head_y - 12,  4, 3, "#6b21a8")
+            px(ox + 11, head_y - 14,  2, 2, "#f8c14a")   # star tip
+            # Purple tint
+            p.fillRect(0, 0, WIDGET_W, WIDGET_H, QColor(80, 0, 120, 50))
+
+        # Sleep talk bubble
+        if getattr(self, "_sleep_talk_show", False) and self._sleep_talk_text:
+            txt = self._sleep_talk_text
+            tw  = min(len(txt) * 5 + 6, WIDGET_W - 4)
+            p.fillRect(2, 0, tw, 13, QColor("#ffffff"))
+            p.setPen(QColor(colors["ink"]))
+            p.drawRect(2, 0, tw, 13)
+            f3 = p.font(); f3.setPointSize(4); f3.setBold(True); p.setFont(f3)
+            p.drawText(4, 10, txt[:20])
 
     def _draw_sleeping(self, painter: QPainter, colors: dict, scale: int):
 
@@ -1648,6 +1892,43 @@ def _setup_tray_icon(app: QApplication, companion: "PixelCompanion") -> QSystemT
 
     menu.addSeparator()
 
+    # ── Productivity submenu ───────────────────────────────────────────────
+    prod_menu = menu.addMenu("⏱ Productivity")
+
+    pomo_action = QAction("▶ Start Pomodoro (25/5)", menu)
+    def toggle_pomo():
+        if companion._focus_mode:
+            companion._stop_focus_mode()
+            pomo_action.setText("▶ Start Pomodoro (25/5)")
+        else:
+            companion._start_focus_mode()
+            pomo_action.setText("⏹ Stop Pomodoro")
+    pomo_action.triggered.connect(toggle_pomo)
+    prod_menu.addAction(pomo_action)
+
+    def set_custom_pomo():
+        from PyQt6.QtWidgets import QInputDialog
+        mins, ok = QInputDialog.getInt(None, "Pomodoro", "Work minutes:", 25, 1, 120)
+        if ok:
+            companion._pomo_work_mins = mins
+            companion._start_focus_mode()
+            pomo_action.setText("⏹ Stop Pomodoro")
+    prod_menu.addAction(QAction("Custom Pomodoro...", menu,
+                                triggered=lambda: set_custom_pomo()))
+
+    prod_menu.addSeparator()
+
+    def set_todo_fn():
+        from PyQt6.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getText(None, "Task Sign", "Current task (20 chars):")
+        if ok:
+            companion.set_todo(text)
+    prod_menu.addAction(QAction("📝 Set Task Sign...", menu,
+                                triggered=lambda: set_todo_fn()))
+    prod_menu.addAction(QAction("✖ Clear Task Sign", menu,
+                                triggered=lambda: companion.set_todo("")))
+
+    menu.addSeparator()
     quit_action = QAction("Quit PixelMate", menu)
     quit_action.triggered.connect(app.quit)
     menu.addAction(quit_action)
@@ -1726,12 +2007,39 @@ class PixelDog(QWidget):
     # ── Drawing ───────────────────────────────────────────────────────────────
 
     def paintEvent(self, _event):                        # noqa: N802
+        import math, random
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         c     = self.companion
+        is_sleeping = (c.state == "sleep" and c.sleep_anim_phase == "hidden")
         state = c.state
         frame = self.frame
-        flip  = c.direction < 0   # mirror when facing left
+        flip  = c.direction < 0
+
+        # Dog curled up while companion is hidden
+        if is_sleeping:
+            def dp(x, y, w, h, col):
+                painter.fillRect(x, y, w, h, QColor(col) if isinstance(col, str) else col)
+            dp(6,  28, 34, 12, "#d4922a")
+            dp(8,  24, 14,  8, "#d4922a")
+            dp(10, 26,  8,  4, "#f0c060")
+            dp(8,  24, 14,  3, "#8b5a10")
+            dp(12, 28,  4,  2, "#2a1a0a")
+            dp(30, 30, 10,  6, "#d4922a")
+            dp(36, 26,  6,  4, "#d4922a")
+            bob = int(math.sin(frame * 0.4))
+            dp(34, 12 + bob, 5, 5, "#f6f7ef")
+            painter.setPen(QColor("#12151f"))
+            fz = painter.font(); fz.setPointSize(4); fz.setBold(True)
+            painter.setFont(fz)
+            painter.drawText(34, 20 + bob, "z")
+            # Bone dream bubble
+            if (frame // 8) % 2 == 0:
+                dp(16, 5, 14, 5, "#f6f7ef")
+                dp(14, 3,  4, 4, "#f6f7ef")
+                dp(28, 3,  4, 4, "#f6f7ef")
+            painter.end()
+            return
 
         def px(x, y, w, h, col):
             if flip:

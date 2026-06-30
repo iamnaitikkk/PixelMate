@@ -17,7 +17,10 @@ class User(db.Model):
     # tell at a glance which users can also use a password (and so a
     # Google-only account can't be hijacked by someone setting a password
     # through some other future feature without first verifying ownership).
-    google_id = db.Column(db.String(255), unique=True, nullable=True, index=True)
+    google_id  = db.Column(db.String(255), unique=True, nullable=True, index=True)
+    username   = db.Column(db.String(32),  unique=True, nullable=True,  index=True)
+    bio        = db.Column(db.String(160), nullable=True)
+    is_public  = db.Column(db.Boolean,  default=True, nullable=False)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
     avatars = db.relationship("Avatar", backref="user", cascade="all, delete-orphan")
@@ -31,7 +34,15 @@ class User(db.Model):
         return check_password_hash(self.password_hash, password)
 
     def to_dict(self):
-        return {"id": self.id, "email": self.email, "name": self.name}
+        return {
+            "id":        self.id,
+            "email":     self.email,
+            "name":      self.name,
+            "username":  self.username,
+            "bio":       self.bio,
+            "isPublic":  self.is_public,
+            "hasUsername": self.username is not None,
+        }
 
 
 class Avatar(db.Model):
@@ -77,4 +88,80 @@ class AvatarVersion(db.Model):
             "config": self.config,
             "preview": self.preview_data,
             "createdAt": self.created_at.isoformat(),
+        }
+
+
+# ── Social: Post ──────────────────────────────────────────────────────────────
+class Post(db.Model):
+    id          = db.Column(db.Integer, primary_key=True)
+    user_id     = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    caption     = db.Column(db.String(500), nullable=True)
+    image_url   = db.Column(db.String(1024), nullable=True)   # base64 or external URL
+    companion_id= db.Column(db.Integer, db.ForeignKey("avatar.id"), nullable=True)
+    created_at  = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+    author   = db.relationship("User",   backref=db.backref("posts",    lazy="dynamic"))
+    companion= db.relationship("Avatar", backref=db.backref("posts",    lazy="dynamic"))
+    likes    = db.relationship("Like",   backref="post", cascade="all, delete-orphan", lazy="dynamic")
+    comments = db.relationship("Comment",backref="post", cascade="all, delete-orphan",
+                               order_by="Comment.created_at", lazy="dynamic")
+
+    def like_count(self):
+        return self.likes.count()
+
+    def to_dict(self, current_user_id=None):
+        liked = False
+        if current_user_id:
+            liked = self.likes.filter_by(user_id=current_user_id).first() is not None
+        author = self.author
+        preview = None
+        if self.companion and self.companion.current_version:
+            preview = self.companion.current_version.preview_data
+        return {
+            "id":           self.id,
+            "caption":      self.caption,
+            "imageUrl":     self.image_url,
+            "createdAt":    self.created_at.isoformat(),
+            "likeCount":    self.like_count(),
+            "commentCount": self.comments.count(),
+            "liked":        liked,
+            "author": {
+                "id":       author.id,
+                "name":     author.name,
+                "username": author.username,
+                "preview":  preview,
+            },
+            "companionPreview": preview,
+            "companionName":    self.companion.name if self.companion else None,
+        }
+
+
+# ── Social: Like ──────────────────────────────────────────────────────────────
+class Like(db.Model):
+    id      = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    post_id = db.Column(db.Integer, db.ForeignKey("post.id"), nullable=False)
+    __table_args__ = (db.UniqueConstraint("user_id", "post_id", name="uq_like"),)
+
+
+# ── Social: Comment ───────────────────────────────────────────────────────────
+class Comment(db.Model):
+    id         = db.Column(db.Integer, primary_key=True)
+    user_id    = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    post_id    = db.Column(db.Integer, db.ForeignKey("post.id"), nullable=False)
+    body       = db.Column(db.String(500), nullable=False)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+    author = db.relationship("User", backref=db.backref("comments", lazy="dynamic"))
+
+    def to_dict(self):
+        return {
+            "id":        self.id,
+            "body":      self.body,
+            "createdAt": self.created_at.isoformat(),
+            "author": {
+                "id":       self.author.id,
+                "name":     self.author.name,
+                "username": self.author.username,
+            },
         }

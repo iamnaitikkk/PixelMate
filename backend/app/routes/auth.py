@@ -1,3 +1,4 @@
+import re
 from flask import Blueprint, current_app, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
 from google.auth.transport import requests as google_requests
@@ -106,3 +107,75 @@ def google_signin():
 def me():
     user = User.query.get_or_404(int(get_jwt_identity()))
     return {"user": user.to_dict()}
+
+
+USERNAME_RE = re.compile(r'^[a-z0-9_]{3,32}$')
+
+
+@auth_bp.get("/check-username/<username>")
+def check_username(username):
+    """Check if a username is available (public, no auth needed)."""
+    username = username.lower().strip()
+    if not USERNAME_RE.match(username):
+        return {"available": False, "reason": "3-32 chars: a-z, 0-9, underscore only"}, 200
+    taken = User.query.filter_by(username=username).first() is not None
+    return {"available": not taken}, 200
+
+
+@auth_bp.post("/set-username")
+@jwt_required()
+def set_username():
+    """Set or update the current user's username (once every 30 days)."""
+    from datetime import timedelta
+    user = User.query.get_or_404(int(get_jwt_identity()))
+    data = request.get_json() or {}
+    username = (data.get("username") or "").lower().strip()
+
+    if not USERNAME_RE.match(username):
+        return {"message": "3-32 chars: a-z, 0-9, underscore only"}, 400
+    if User.query.filter(User.username == username, User.id != user.id).first():
+        return {"message": "Username already taken"}, 409
+
+    user.username = username
+    db.session.commit()
+    return {"user": user.to_dict()}, 200
+
+
+@auth_bp.patch("/profile")
+@jwt_required()
+def update_profile():
+    """Update bio and privacy setting."""
+    user = User.query.get_or_404(int(get_jwt_identity()))
+    data = request.get_json() or {}
+    if "bio" in data:
+        user.bio = (data["bio"] or "")[:160]
+    if "isPublic" in data:
+        user.is_public = bool(data["isPublic"])
+    db.session.commit()
+    return {"user": user.to_dict()}, 200
+
+
+@auth_bp.get("/u/<username>")
+def public_profile(username):
+    """Public profile — returns user info + their companions (if public)."""
+    user = User.query.filter_by(username=username.lower()).first_or_404()
+    if not user.is_public:
+        return {"message": "This profile is private"}, 403
+
+    companions = []
+    for av in user.avatars:
+        cur = av.current_version
+        if cur:
+            companions.append({
+                "id":      av.id,
+                "name":    av.name,
+                "preview": cur.preview_data,
+            })
+
+    return {
+        "username":   user.username,
+        "name":       user.name,
+        "bio":        user.bio,
+        "companions": companions,
+        "joinedAt":   user.created_at.isoformat(),
+    }, 200

@@ -82,7 +82,7 @@ echo [4/5] Building the silent launcher...
 > "%ROOT%\launch_silent.vbs" (
     echo Set objShell = CreateObject^("WScript.Shell"^)
     echo objShell.CurrentDirectory = "%ROOT%"
-    echo pythonExe = "%ROOT%\venv\Scripts\pythonw.exe"
+    echo pythonExe = "%ROOT%\venv\Scripts\python.exe"
     echo scriptPath = "%ROOT%\launcher.py"
     echo objShell.Run Chr^(34^) ^& pythonExe ^& Chr^(34^) ^& " " ^& Chr^(34^) ^& scriptPath ^& Chr^(34^), 0, False
 )

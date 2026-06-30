@@ -6,6 +6,7 @@ from .config import Config
 from .models import db
 from .routes.auth import auth_bp
 from .routes.avatars import avatars_bp
+from .routes.social import social_bp
 
 
 def create_app(config_class=Config):
@@ -26,10 +27,21 @@ def create_app(config_class=Config):
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(avatars_bp, url_prefix="/api/avatars")
+    app.register_blueprint(social_bp, url_prefix="/api/social")
 
     @app.get("/api/health")
     def health():
         return {"status": "ok", "service": "pixelmate-api"}
+
+    # Serve uploaded images
+    import os
+    from flask import send_from_directory
+    uploads_dir = os.path.join(os.path.dirname(__file__), "..", "uploads")
+    os.makedirs(uploads_dir, exist_ok=True)
+
+    @app.get("/uploads/<path:filename>")
+    def serve_upload(filename):
+        return send_from_directory(os.path.abspath(uploads_dir), filename)
 
     with app.app_context():
         db.create_all()

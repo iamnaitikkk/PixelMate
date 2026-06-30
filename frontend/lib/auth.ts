@@ -3,14 +3,27 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
-export type StoredUser = { id: number; name: string; email: string };
+export type StoredUser = {
+  id: number;
+  name: string;
+  email: string;
+  username?: string | null;
+  bio?: string | null;
+  isPublic?: boolean;
+  hasUsername?: boolean;
+};
 
 const TOKEN_KEY = "pixelmate_token";
-const USER_KEY = "pixelmate_user";
+const USER_KEY  = "pixelmate_user";
 
 export function getStoredToken() {
   if (typeof window === "undefined") return "";
   return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+// Alias used by lib/api.ts
+export function getToken() {
+  return getStoredToken();
 }
 
 export function getStoredUser(): StoredUser | null {
@@ -27,9 +40,6 @@ export function getStoredUser(): StoredUser | null {
 export function storeSession(token: string, user: StoredUser) {
   localStorage.setItem(TOKEN_KEY, token);
   localStorage.setItem(USER_KEY, JSON.stringify(user));
-  // Let any mounted components (like the Header) in this same tab know
-  // the session changed, since the native "storage" event only fires
-  // for other tabs/windows, not the one that made the change.
   window.dispatchEvent(new Event("pixelmate-auth-change"));
 }
 
@@ -39,11 +49,8 @@ export function clearSession() {
   window.dispatchEvent(new Event("pixelmate-auth-change"));
 }
 
-/** Live-updating hook for the currently logged-in user (or null). Re-reads
- * from localStorage on mount and whenever the session changes, so the
- * Header can reactively swap between "Login" and "username + Logout". */
 export function useCurrentUser() {
-  const [user, setUser] = useState<StoredUser | null>(null);
+  const [user, setUser]   = useState<StoredUser | null>(null);
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
@@ -76,4 +83,3 @@ export function useRequireAuth() {
 
   return { checked };
 }
-

@@ -2,54 +2,113 @@
 @tailwind components;
 @tailwind utilities;
 
+@import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+
+/* ── Light theme ─────────────────────────────────────────────────────────── */
 :root {
-  color: #12151f;
-  background: #f6f7ef;
+  --bg:        #87ceeb;   /* sky blue like screenshot */
+  --bg-card:   #ffffff;
+  --bg-dark:   #12151f;
+  --text:      #12151f;
+  --text-mute: #475569;
+  --border:    #12151f;
+  --shadow:    #12151f;
+  --mint:      #38d996;
+  --amber:     #f8c14a;
+  --coral:     #ff6b6b;
+  --sky:       #54a7ff;
+  --cream:     #f6f7ef;
+  --section-alt: #f0f0e8;
 }
 
-* {
-  box-sizing: border-box;
+/* ── Dark theme ──────────────────────────────────────────────────────────── */
+.dark {
+  --bg:        #0d1117;
+  --bg-card:   #161b22;
+  --bg-dark:   #010409;
+  --text:      #f0f6fc;
+  --text-mute: #8b949e;
+  --border:    #30363d;
+  --shadow:    #58a6ff;
+  --mint:      #38d996;
+  --amber:     #f8c14a;
+  --coral:     #ff6b6b;
+  --sky:       #54a7ff;
+  --cream:     #161b22;
+  --section-alt: #0d1117;
 }
+
+* { box-sizing: border-box; }
 
 body {
   margin: 0;
   min-height: 100vh;
+  background-color: var(--bg);
+  color: var(--text);
+  transition: background-color 0.3s, color 0.3s;
 }
 
-button,
-input,
-select {
-  font: inherit;
-}
+button, input, select { font: inherit; }
 
-.pixelated {
-  image-rendering: pixelated;
-}
+.pixelated { image-rendering: pixelated; }
 
-/* ── Neo-brutalist "press in" click animation ───────────────────────────
-   Used on every shadow-crisp button/link across the app so clicking feels
-   like physically pushing the element into its hard-offset shadow, then
-   springing back. Works with any element that already has shadow-crisp +
-   border-ink (the shadow shrinks to 0 and the element shifts by the same
-   amount the shadow used to occupy). */
+/* ── Neo-brutalist press animations ─────────────────────────────────────── */
 .press-crisp {
   transition: transform 110ms cubic-bezier(0.34, 1.56, 0.64, 1),
-    box-shadow 110ms cubic-bezier(0.34, 1.56, 0.64, 1);
+              box-shadow 110ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
-
 .press-crisp:active {
   transform: translate(6px, 6px);
-  box-shadow: 0 0 0 #12151f;
+  box-shadow: 0 0 0 var(--border) !important;
 }
-
-/* Same press-in feel, scaled for the smaller 4px shadow used on compact/
-   icon-only buttons (e.g. the radial wheel buttons, dashboard card actions). */
 .press-crisp-sm {
   transition: transform 100ms cubic-bezier(0.34, 1.56, 0.64, 1),
-    box-shadow 100ms cubic-bezier(0.34, 1.56, 0.64, 1);
+              box-shadow 100ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
-
 .press-crisp-sm:active {
   transform: translate(4px, 4px);
-  box-shadow: 0 0 0 #12151f;
+  box-shadow: 0 0 0 var(--border) !important;
 }
+
+/* ── Pixel scanline overlay (subtle) ────────────────────────────────────── */
+.scanlines::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0,0,0,0.03) 2px,
+    rgba(0,0,0,0.03) 4px
+  );
+  pointer-events: none;
+}
+
+/* ── Pixel blink cursor ─────────────────────────────────────────────────── */
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0; }
+}
+.pixel-cursor::after {
+  content: '█';
+  animation: blink 1s step-end infinite;
+  margin-left: 2px;
+}
+
+/* ── Floating animation ─────────────────────────────────────────────────── */
+@keyframes float {
+  0%, 100% { transform: translateY(0px); }
+  50%       { transform: translateY(-8px); }
+}
+.float-anim { animation: float 3s ease-in-out infinite; }
+
+/* ── Theme variables as Tailwind-friendly classes ───────────────────────── */
+.bg-theme       { background-color: var(--bg); }
+.bg-theme-card  { background-color: var(--bg-card); }
+.bg-theme-dark  { background-color: var(--bg-dark); }
+.text-theme     { color: var(--text); }
+.text-theme-mute { color: var(--text-mute); }
+.border-theme   { border-color: var(--border); }
+.shadow-theme   { box-shadow: 6px 6px 0 var(--shadow); }
+.shadow-theme-sm { box-shadow: 3px 3px 0 var(--shadow); }

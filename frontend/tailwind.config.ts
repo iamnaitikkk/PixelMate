@@ -2,6 +2,7 @@ import type { Config } from "tailwindcss";
 
 const config: Config = {
   content: ["./app/**/*.{ts,tsx}", "./components/**/*.{ts,tsx}"],
+  darkMode: "class",
   theme: {
     extend: {
       colors: {
@@ -13,6 +14,10 @@ const config: Config = {
       },
       boxShadow: {
         crisp: "6px 6px 0 #12151f",
+        "crisp-white": "6px 6px 0 #ffffff",
+      },
+      fontFamily: {
+        pixel: ["var(--font-pixel)", "monospace"],
       },
     },
   },
